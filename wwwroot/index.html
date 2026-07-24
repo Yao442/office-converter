@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="theme-color" content="#3157d5" />
+<title>Office File Converter</title>
+<link rel="stylesheet" href="/site.css" />
+</head>
+<body>
+<main class="shell converter-shell">
+  <div id="siteBanner" class="site-banner" role="status" hidden></div>
+  <header class="topbar">
+    <div class="brand"><div class="brand-mark" aria-hidden="true">OC</div><div><p class="eyebrow">CACI</p><h1>Department of Homeland Security</h1></div></div>
+  </header>
+  <section class="panel">
+    <div class="panel-header">
+      <h2>Modernize legacy documents</h2>
+      <p class="sub">Convert older Word, Excel, PowerPoint, and RTF files into current Office formats. Select up to 20 files at once.</p>
+    </div>
+    <div class="panel-body">
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-controls="fileInput">
+        <div><div class="upload-icon" aria-hidden="true">+</div><strong>Choose files or drag them here</strong><span>Each file can be up to 50 MB</span></div>
+        <input id="fileInput" type="file" multiple accept=".doc,.dot,.xls,.xlt,.ppt,.pot,.pps,.rtf" />
+      </div>
+      <div id="selectionHeader" class="selection-header" hidden><strong id="fileCount">Selected files</strong><span class="hint" id="totalSize"></span></div>
+      <ul id="fileList" class="file-list"></ul>
+      <div class="converter-actions"><button id="convertBtn" class="button" disabled>Convert selected files</button></div>
+      <div id="message" class="message" role="status" aria-live="polite"></div>
+      <div class="format-row" aria-label="Supported formats"><span class="format-chip">DOC</span><span class="format-chip">DOT</span><span class="format-chip">XLS</span><span class="format-chip">XLT</span><span class="format-chip">PPT</span><span class="format-chip">POT</span><span class="format-chip">PPS</span><span class="format-chip">RTF</span></div>
+    </div>
+  </section>
+</main>
+<script src="/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="theme-color" content="#3157d5" />
+<title>Office Converter Administration</title>
+<link rel="stylesheet" href="/site.css" />
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <div class="brand"><div class="brand-mark" aria-hidden="true">OC</div><div><p class="eyebrow">Configuration</p><h1>Administrator console</h1></div></div>
+    <div class="header-actions">
+      <button id="logout-button" class="button secondary" type="button" hidden>Sign out</button>
+      <a href="/" class="button secondary">Back to converter</a>
+    </div>
+  </header>
+  <p id="message" class="message" role="status" aria-live="polite">Loading authenticated server status&hellip;</p>
+  <section id="local-login-section" class="panel" hidden>
+    <div class="panel-header"><h2>Sign in with the break-glass account</h2></div>
+    <div class="panel-body">
+      <p class="hint">Use this only if Windows authentication isn't available or your account isn't in an authorized group.</p>
+      <form id="local-login-form">
+        <div class="field"><label for="local-username">Username</label><input id="local-username" name="username" type="text" autocomplete="username" required /></div>
+        <div class="field"><label for="local-password">Password</label><input id="local-password" name="password" type="password" autocomplete="current-password" required /></div>
+        <div class="form-actions"><button class="button" type="submit">Sign in</button></div>
+      </form>
+    </div>
+  </section>
+  <div id="admin-console" class="admin-grid" hidden>
+    <section class="panel wide"><div class="panel-header"><h2>Server and Active Directory</h2></div><div class="panel-body"><dl id="status" class="status-grid"></dl></div></section>
+    <section class="panel">
+      <div class="panel-header"><h2>AD authorization</h2></div>
+      <div class="panel-body">
+        <p class="hint">Use one group per line in <code>DOMAIN\Group</code> form. Empty user groups permit every authenticated domain user. Saved changes apply immediately.</p>
+        <form id="authentication-form">
+          <div class="field"><label for="admin-groups">Administrator groups</label><textarea id="admin-groups" rows="4" required></textarea></div>
+          <div class="field"><label for="user-groups">Converter user groups</label><textarea id="user-groups" rows="4"></textarea></div>
+          <div class="form-actions"><button class="button" type="submit">Save authorization</button></div>
+        </form>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>AD trust diagnostics</h2></div>
+      <div class="panel-body">
+        <p class="hint">Verifies that Windows can resolve the configured AD groups through the machine's domain trust. This does not store domain credentials.</p>
+        <div id="ad-trust-summary" class="trust-summary">Waiting for validation…</div>
+        <ul id="ad-trust-groups" class="trust-list"></ul>
+        <div class="form-actions"><button id="validate-ad-button" class="button secondary" type="button">Validate AD trust</button></div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>Optional LDAP connection</h2></div>
+      <div class="panel-body">
+        <p class="hint">Use LDAP/LDAPS for additional directory connectivity checks. Windows Integrated Authentication remains the user sign-in method. Bind passwords are encrypted for this Windows service identity using DPAPI.</p>
+        <form id="ldap-form">
+          <div class="field"><label><input id="ldap-enabled" type="checkbox" /> Enable LDAP profile</label></div>
+          <div class="field"><label for="ldap-host">Directory server</label><input id="ldap-host" type="text" placeholder="dc01.example.com" required /></div>
+          <div class="field"><label for="ldap-port">Port</label><input id="ldap-port" type="number" min="1" max="65535" value="636" required /></div>
+          <div class="field"><label><input id="ldap-ssl" type="checkbox" checked /> Use LDAPS (recommended)</label></div>
+          <div class="field"><label for="ldap-base-dn">Base DN</label><input id="ldap-base-dn" type="text" placeholder="DC=example,DC=com" required /></div>
+          <div class="field"><label for="ldap-bind-username">Bind username (optional)</label><input id="ldap-bind-username" type="text" autocomplete="username" placeholder="EXAMPLE\\svc-ldap" /><small class="hint">Leave blank to bind non-interactively as the Windows service identity.</small></div>
+          <div class="field"><label for="ldap-password">Bind Password</label><input id="ldap-password" type="password" autocomplete="new-password" /><small id="ldap-password-status" class="hint">Leave blank to retain the stored password.</small></div>
+          <div id="ldap-result" class="message" role="status"></div>
+          <div class="form-actions header-actions">
+            <button id="test-ldap-button" class="button secondary" type="button">Test connection</button>
+            <button class="button" type="submit">Save LDAP profile</button>
+          </div>
+        </form>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>HTTPS certificate</h2></div>
+      <div class="panel-body">
+        <p class="hint">Upload a password-protected PFX locally over HTTP or through an existing HTTPS connection. The password is never saved.</p>
+        <form id="certificate-form">
+          <div class="field"><label for="certificate">PFX certificate</label><input id="certificate" name="certificate" type="file" accept=".pfx,.p12" required /></div>
+          <div class="field"><label for="password">PFX password</label><input id="password" name="password" type="password" autocomplete="off" /></div>
+          <div class="form-actions"><button class="button" type="submit">Install and enable HTTPS</button></div>
+        </form>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>Site banner</h2></div>
+      <div class="panel-body">
+        <p class="hint">Shown to everyone on the converter page. Saves immediately, no restart required. Leave blank to hide it.</p>
+        <form id="banner-form">
+          <div class="field"><label for="banner-message">Banner message</label><textarea id="banner-message" rows="4" maxlength="500"></textarea></div>
+          <div class="form-actions"><button class="button" type="submit">Save banner</button></div>
+        </form>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>Break-glass administrator</h2></div>
+      <div class="panel-body">
+        <p class="hint">Emergency local sign-in used only when Windows authentication isn't available. Username: <code id="local-admin-username">breakglass-admin</code>. The initial password was shown once at first startup and printed to the server's data directory - change it here after first use.</p>
+        <form id="local-admin-password-form">
+          <div class="field"><label for="new-local-password">New password</label><input id="new-local-password" name="newPassword" type="password" autocomplete="new-password" minlength="12" required /></div>
+          <div class="field"><label for="confirm-local-password">Confirm new password</label><input id="confirm-local-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="12" required /></div>
+          <div class="form-actions"><button class="button" type="submit">Update break-glass password</button></div>
+        </form>
+      </div>
+    </section>
+    <section class="panel wide">
+      <div class="panel-header"><h2>Recent audit events</h2><p class="hint">The latest authentication and conversion activity on this server.</p></div>
+      <div class="panel-body table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Event</th><th>Outcome</th><th>Address</th><th>Request</th></tr></thead><tbody id="audit"></tbody></table></div>
+    </section>
+  </div>
+</main>
+<script src="/admin.js" defer></script>
+</body>
+</html>

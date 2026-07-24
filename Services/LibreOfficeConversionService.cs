@@ -1,0 +1,200 @@
+using System.Diagnostics;
+
+namespace OfficeConverter.Services;
+
+public class LibreOfficeNotFoundException : Exception
+{
+    public LibreOfficeNotFoundException(string message) : base(message) { }
+}
+
+public class ConversionFailedException : Exception
+{
+    public ConversionFailedException(string message) : base(message) { }
+}
+
+/// <summary>
+/// Wraps LibreOffice's headless CLI (soffice --convert-to) to convert legacy Office
+/// documents to their modern OOXML equivalents. Each conversion gets its own scratch
+/// LibreOffice user profile so concurrent conversions don't contend for the same
+/// profile lock, and overall concurrency is capped since headless soffice instances
+/// are heavy.
+/// </summary>
+public class LibreOfficeConversionService
+{
+    private readonly IHostEnvironment _environment;
+    private readonly ILogger<LibreOfficeConversionService> _logger;
+    private readonly SemaphoreSlim _concurrencyLimiter;
+    private readonly Lazy<string> _sofficePath;
+
+    public LibreOfficeConversionService(
+        IConfiguration configuration,
+        IHostEnvironment environment,
+        ILogger<LibreOfficeConversionService> logger)
+    {
+        _logger = logger;
+        _environment = environment;
+        _sofficePath = new Lazy<string>(() => ResolveSofficePath(configuration, _environment));
+
+        var maxConcurrency = configuration.GetValue("LibreOffice:MaxConcurrentConversions", 2);
+        if (maxConcurrency < 1) maxConcurrency = 1;
+        _concurrencyLimiter = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+    }
+
+    public bool IsAvailable
+    {
+        get
+        {
+            try { _ = _sofficePath.Value; return true; }
+            catch (LibreOfficeNotFoundException) { return false; }
+        }
+    }
+
+    private static string ResolveSofficePath(IConfiguration configuration, IHostEnvironment environment)
+    {
+        var configured = configuration["LibreOffice:ExecutablePath"];
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+            return configured;
+
+        string[] candidates =
+        [
+            Path.Combine(environment.ContentRootPath, "libreoffice", "program", "soffice.exe"),
+            @"C:\Program Files\LibreOffice\program\soffice.exe",
+            @"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ];
+
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        throw new LibreOfficeNotFoundException(
+            "Could not locate soffice.exe. Install LibreOffice or set LibreOffice:ExecutablePath in appsettings.json.");
+    }
+
+    /// <summary>
+    /// Converts a single file to the given target format (e.g. "docx"). Returns the full
+    /// path to the converted file. The input file must already sit in its own scratch
+    /// directory; the converted output is written alongside it.
+    /// </summary>
+    public async Task<string> ConvertAsync(string inputFilePath, string targetFormat, CancellationToken cancellationToken)
+    {
+        var soffice = _sofficePath.Value;
+        var outputDir = Path.GetDirectoryName(inputFilePath)!;
+        var profileDir = Path.Combine(Path.GetTempPath(), "OfficeConverter-profiles", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(profileDir);
+        await WriteHardenedUserProfileAsync(profileDir, cancellationToken);
+
+        try
+        {
+            await _concurrencyLimiter.WaitAsync(cancellationToken);
+            try
+            {
+                var profileUri = new Uri(profileDir).AbsoluteUri;
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = soffice,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                };
+                startInfo.ArgumentList.Add("--headless");
+                startInfo.ArgumentList.Add("--norestore");
+                startInfo.ArgumentList.Add($"-env:UserInstallation={profileUri}");
+                startInfo.ArgumentList.Add("--convert-to");
+                startInfo.ArgumentList.Add(targetFormat);
+                startInfo.ArgumentList.Add("--outdir");
+                startInfo.ArgumentList.Add(outputDir);
+                startInfo.ArgumentList.Add(inputFilePath);
+
+                using var process = new Process { StartInfo = startInfo };
+                process.Start();
+
+                var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+                var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(TimeSpan.FromMinutes(3));
+                try
+                {
+                    await process.WaitForExitAsync(timeoutCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    await TryKillAndWaitAsync(process);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new ConversionFailedException("Conversion timed out after 3 minutes.");
+                }
+
+                var stdOut = await stdOutTask;
+                var stdErr = await stdErrTask;
+
+                if (process.ExitCode != 0)
+                {
+                    _logger.LogWarning("soffice exited with code {Code}. stdout: {StdOut} stderr: {StdErr}",
+                        process.ExitCode, stdOut, stdErr);
+                    throw new ConversionFailedException($"LibreOffice conversion failed (exit code {process.ExitCode}).");
+                }
+
+                var expectedOutput = Path.Combine(outputDir, Path.GetFileNameWithoutExtension(inputFilePath) + "." + targetFormat);
+                if (!File.Exists(expectedOutput))
+                {
+                    _logger.LogWarning("Expected output not found at {Path}. stdout: {StdOut} stderr: {StdErr}",
+                        expectedOutput, stdOut, stdErr);
+                    throw new ConversionFailedException("Conversion completed but the output file was not produced.");
+                }
+
+                return expectedOutput;
+            }
+            finally
+            {
+                _concurrencyLimiter.Release();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(profileDir);
+        }
+    }
+
+    /// <summary>
+    /// Seeds a fresh LibreOffice user profile with macro security locked to "never run".
+    /// Uploaded documents are untrusted; without this, an embedded AutoOpen/AutoExec
+    /// macro in a crafted .doc/.xls/.ppt could execute as soon as soffice loads it.
+    /// </summary>
+    private static async Task WriteHardenedUserProfileAsync(string profileDir, CancellationToken cancellationToken)
+    {
+        var userDir = Path.Combine(profileDir, "user");
+        Directory.CreateDirectory(userDir);
+
+        const string registryXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+             <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+             <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+            </oor:items>
+            """;
+
+        await File.WriteAllTextAsync(Path.Combine(userDir, "registrymodifications.xcu"), registryXml, cancellationToken);
+    }
+
+    private static async Task TryKillAndWaitAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+        }
+        catch
+        {
+            // Best effort: the process may already have exited or become inaccessible.
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try { Directory.Delete(path, recursive: true); } catch { /* best effort cleanup */ }
+    }
+}

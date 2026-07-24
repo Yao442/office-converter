@@ -1,0 +1,12 @@
+bin/
+obj/
+artifacts/
+data/
+runtime-settings.json
+runtime-settings.json.tmp
+.vs/
+*.user
+*.suo
+*.pfx
+*.p12
+*local-admin-initial-password*
