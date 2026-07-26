@@ -20,14 +20,21 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 
 $data = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $data | Out-Null
-$acl = Get-Acl -LiteralPath $data
-$rule = [Security.AccessControl.FileSystemAccessRule]::new(
-    $ServiceAccount,
-    [Security.AccessControl.FileSystemRights]::Modify,
-    [Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit",
-    [Security.AccessControl.PropagationFlags]::None,
-    [Security.AccessControl.AccessControlType]::Allow)
-$acl.SetAccessRule($rule)
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($principal in @(
+        @{ Identity = "BUILTIN\Administrators"; Rights = "FullControl" },
+        @{ Identity = "NT AUTHORITY\SYSTEM"; Rights = "FullControl" },
+        @{ Identity = $ServiceAccount; Rights = "Modify" }
+    )) {
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $principal.Identity,
+        [Security.AccessControl.FileSystemRights]$principal.Rights,
+        [Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit",
+        [Security.AccessControl.PropagationFlags]::None,
+        [Security.AccessControl.AccessControlType]::Allow)
+    $acl.AddAccessRule($rule)
+}
 Set-Acl -LiteralPath $data -AclObject $acl
 
 if ($ServiceAccount -eq "NT AUTHORITY\NetworkService") {
@@ -45,4 +52,4 @@ if ($ServiceAccount -eq "NT AUTHORITY\NetworkService") {
 
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/none/0
 Start-Service -Name $ServiceName
-Write-Host "Installed and started '$ServiceName'. Open http://$env:COMPUTERNAME`:5000/admin.html locally."
+Write-Host "Installed and started '$ServiceName'. Open http://localhost/admin.html on this server."

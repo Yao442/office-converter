@@ -9,16 +9,14 @@ public sealed class AuthorizationGroupService
 {
     private GroupSnapshot _snapshot;
 
-    public AuthorizationGroupService(string[] administratorGroups, string[] userGroups)
+    public AuthorizationGroupService(string[] administratorGroups)
     {
-        _snapshot = new GroupSnapshot(administratorGroups, userGroups);
+        _snapshot = new GroupSnapshot(administratorGroups);
     }
 
     public string[] AdministratorGroups => Volatile.Read(ref _snapshot).AdministratorGroups;
-    public string[] UserGroups => Volatile.Read(ref _snapshot).UserGroups;
+    public void Update(string[] administratorGroups) =>
+        Volatile.Write(ref _snapshot, new GroupSnapshot(administratorGroups));
 
-    public void Update(string[] administratorGroups, string[] userGroups) =>
-        Volatile.Write(ref _snapshot, new GroupSnapshot(administratorGroups, userGroups));
-
-    private sealed record GroupSnapshot(string[] AdministratorGroups, string[] UserGroups);
+    private sealed record GroupSnapshot(string[] AdministratorGroups);
 }

@@ -1,4 +1,4 @@
-using System.IO.Compression;
+using System.Buffers;
 using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -10,10 +10,15 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.WebUtilities;
 using System.Threading.RateLimiting;
 using OfficeConverter.Services;
+using ContentDispositionHeaderValue = Microsoft.Net.Http.Headers.ContentDispositionHeaderValue;
+using HeaderUtilities = Microsoft.Net.Http.Headers.HeaderUtilities;
+using MediaTypeHeaderValue = Microsoft.Net.Http.Headers.MediaTypeHeaderValue;
 
 const long MaxFileSizeBytes = 50 * 1024 * 1024; // 50 MB per file
+const long MaxBatchSizeBytes = 200 * 1024 * 1024; // 200 MB across all files
 const int MaxFilesPerRequest = 20;
 const long MultipartOverheadAllowanceBytes = 1024 * 1024;
 const string ConversionConcurrencyPolicy = "conversion-concurrency";
@@ -21,8 +26,13 @@ const string LocalAdminLoginPolicy = "local-admin-login";
 const string LocalAdminAuthenticationScheme = "LocalAdmin";
 const string AdaptiveAuthenticationScheme = "AdaptiveAuthentication";
 const string LocalAdminCookieName = "oc_local_admin";
+const string SignedOutCookieName = "oc_signed_out";
+const string PublicConversionCookieName = "oc_conversion_session";
+const string AdministratorSessionClaimType = "urn:officeconverter:administrator-session";
 
 var builder = WebApplication.CreateBuilder(args);
+var hostedBehindIis = !string.IsNullOrEmpty(
+    Environment.GetEnvironmentVariable("ASPNETCORE_PORT"));
 builder.Configuration.AddJsonFile("runtime-settings.json", optional: true, reloadOnChange: false);
 var configuredDataDirectory = builder.Configuration["Server:DataDirectory"] ?? "data";
 var dataDirectory = Path.IsPathRooted(configuredDataDirectory)
@@ -35,12 +45,14 @@ builder.Configuration.AddJsonFile(
 builder.Host.UseWindowsService(options => options.ServiceName = "Office Converter");
 
 builder.Services.AddSingleton<LibreOfficeConversionService>();
+builder.Services.AddSingleton<ConversionJobService>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<ConversionJobService>());
 builder.Services.AddSingleton<AuditLogService>();
 builder.Services.AddSingleton<RuntimeSettingsService>();
 builder.Services.AddSingleton<LocalAdminService>();
 builder.Services.AddSingleton<LdapConnectionService>();
-builder.Services
-    .AddAuthentication(NegotiateDefaults.AuthenticationScheme)
+var authentication = builder.Services.AddAuthentication(LocalAdminAuthenticationScheme);
+authentication
     .AddNegotiate()
     .AddCookie(LocalAdminAuthenticationScheme, options =>
     {
@@ -72,23 +84,23 @@ builder.Services
         // well. Doing both can cause Windows credential UI (including smart-card prompts)
         // even though the local-admin cookie is sufficient for the request.
         options.ForwardDefaultSelector = context =>
-            context.Request.Cookies.ContainsKey(LocalAdminCookieName)
+            context.Request.Cookies.ContainsKey(SignedOutCookieName)
+                ? LocalAdminAuthenticationScheme
+                : context.Request.Cookies.ContainsKey(LocalAdminCookieName)
                 ? LocalAdminAuthenticationScheme
                 : NegotiateDefaults.AuthenticationScheme;
     });
 // Read straight from the persisted runtime-settings.json file, if it exists, rather than
 // through the merged IConfiguration. .NET's layered JSON config merges arrays by index
 // across providers, not by full replacement - if runtime-settings.json ever saves a
-// *shorter* AdminGroups/UserGroups array than appsettings.json's default, the extra
+// *shorter* AdminGroups array than appsettings.json's default, the extra
 // trailing entries from appsettings.json silently survive in the merged result. That
 // defeats the whole point of the "remove a group" admin action, so these two settings
 // are read as a complete array straight from whichever single file actually owns them.
 var runtimeSettingsPath = Path.Combine(dataDirectory, "runtime-settings.json");
 var adminGroups = TryReadGroupsFromRuntimeSettings(runtimeSettingsPath, "AdminGroups")
     ?? builder.Configuration.GetSection("Authentication:AdminGroups").Get<string[]>() ?? [];
-var userGroups = TryReadGroupsFromRuntimeSettings(runtimeSettingsPath, "UserGroups")
-    ?? builder.Configuration.GetSection("Authentication:UserGroups").Get<string[]>() ?? [];
-var authorizationGroups = new AuthorizationGroupService(adminGroups, userGroups);
+var authorizationGroups = new AuthorizationGroupService(adminGroups);
 builder.Services.AddSingleton(authorizationGroups);
 builder.Services.AddAuthorization(options =>
 {
@@ -97,46 +109,42 @@ builder.Services.AddAuthorization(options =>
         .RequireAuthenticatedUser()
         .Build();
     options.AddPolicy("Administrators", policy =>
-        policy.AddAuthenticationSchemes(AdaptiveAuthenticationScheme)
+        policy.AddAuthenticationSchemes(LocalAdminAuthenticationScheme)
+            .RequireAuthenticatedUser()
             .RequireAssertion(context =>
-                authorizationGroups.AdministratorGroups.Any(group => context.User.IsInRole(group))
-                || context.User.HasClaim(LocalAdminService.BreakGlassClaimType, "true")));
-    options.AddPolicy("Users", policy =>
-        policy.AddAuthenticationSchemes(AdaptiveAuthenticationScheme)
-            .RequireAssertion(context =>
-                authorizationGroups.UserGroups.Length == 0
-                || authorizationGroups.UserGroups.Any(group => context.User.IsInRole(group))
+                context.User.HasClaim(AdministratorSessionClaimType, "true")
                 || context.User.HasClaim(LocalAdminService.BreakGlassClaimType, "true")));
 });
 builder.Services.Configure<FormOptions>(options =>
 {
-    options.MultipartBodyLengthLimit =
-        MaxFileSizeBytes * MaxFilesPerRequest + MultipartOverheadAllowanceBytes;
+    options.MultipartBodyLengthLimit = MaxBatchSizeBytes + MultipartOverheadAllowanceBytes;
 });
-builder.WebHost.ConfigureKestrel(options =>
+if (!hostedBehindIis)
 {
-    options.Limits.MaxRequestBodySize =
-        MaxFileSizeBytes * MaxFilesPerRequest + MultipartOverheadAllowanceBytes;
-    options.ListenAnyIP(builder.Configuration.GetValue("Server:HttpPort", 5000));
-
-    var thumbprint = NormalizeThumbprint(builder.Configuration["Server:CertificateThumbprint"]);
-    if (!string.IsNullOrEmpty(thumbprint))
+    builder.WebHost.ConfigureKestrel(options =>
     {
-        var certificate = FindCertificate(thumbprint);
-        options.ListenAnyIP(
-            builder.Configuration.GetValue("Server:HttpsPort", 5443),
-            listen => listen.UseHttps(certificate));
-    }
-});
+        options.Limits.MaxRequestBodySize = MaxBatchSizeBytes + MultipartOverheadAllowanceBytes;
+        options.ListenAnyIP(builder.Configuration.GetValue("Server:HttpPort", 80));
+
+        var thumbprint = NormalizeThumbprint(builder.Configuration["Server:CertificateThumbprint"]);
+        if (!string.IsNullOrEmpty(thumbprint))
+        {
+            var certificate = FindCertificate(thumbprint);
+            options.ListenAnyIP(
+                builder.Configuration.GetValue("Server:HttpsPort", 443),
+                listen => listen.UseHttps(certificate));
+        }
+    });
+}
 builder.Services.AddRateLimiter(options =>
 {
     options.AddPolicy(ConversionConcurrencyPolicy, _ =>
         RateLimitPartition.GetConcurrencyLimiter(
-            partitionKey: "conversion",
+            partitionKey: "conversion-upload",
             factory: _ => new ConcurrencyLimiterOptions
             {
                 PermitLimit = 4,
-                QueueLimit = 8,
+                QueueLimit = 20,
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
             }));
     // The break-glass password is a strong random string, so brute force is already
@@ -174,13 +182,6 @@ if (redirectToHttps)
     app.UseHttpsRedirection();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.UseExceptionHandler(exceptionApp => exceptionApp.Run(async context =>
-{
-    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-    await Results.Problem(
-        "An unexpected server error occurred.",
-        statusCode: StatusCodes.Status500InternalServerError).ExecuteAsync(context);
-}));
 app.Use(async (context, next) =>
 {
     await next();
@@ -195,16 +196,24 @@ app.Use(async (context, next) =>
             cancellationToken: CancellationToken.None);
     }
 });
-app.UseRateLimiter();
+app.UseExceptionHandler(exceptionApp => exceptionApp.Run(async context =>
+{
+    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+    await Results.Problem(
+        "An unexpected server error occurred.",
+        statusCode: StatusCodes.Status500InternalServerError).ExecuteAsync(context);
+}));
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapGet("/api/health", (LibreOfficeConversionService converter) =>
     Results.Ok(new { status = converter.IsAvailable ? "ready" : "degraded" }))
     .AllowAnonymous();
 
 app.MapGet("/api/supported-formats", () =>
-    Results.Ok(OfficeFormatMap.SupportedExtensions));
+    Results.Ok(OfficeFormatMap.SupportedExtensions))
+    .AllowAnonymous();
 
 app.MapGet("/api/me", (HttpContext context) =>
     Results.Ok(new
@@ -227,7 +236,6 @@ app.MapGet("/api/admin/status", (HttpContext context, LibreOfficeConversionServi
         libreOfficeAvailable = converter.IsAvailable,
         https = context.Request.IsHttps,
         adminGroups = groups.AdministratorGroups,
-        userGroups = groups.UserGroups,
         localAdminUsername = localAdmin.Username,
         restartRequiredForConfigurationChanges = false,
     }))
@@ -241,7 +249,6 @@ app.MapGet("/api/admin/ad-trust", (HttpContext context, AuthorizationGroupServic
 {
     var groups = authorization.AdministratorGroups
         .Select(group => (Name: group, Purpose: "Administrator"))
-        .Concat(authorization.UserGroups.Select(group => (Name: group, Purpose: "Converter user")))
         .DistinctBy(group => group.Name, StringComparer.OrdinalIgnoreCase)
         .Select(group =>
         {
@@ -429,17 +436,15 @@ app.MapPost("/api/admin/authentication", async (
         return Results.BadRequest("Administrative changes require HTTPS or a loopback connection and a same-origin request.");
 
     var newAdmins = NormalizeGroups(update.AdminGroups);
-    var newUsers = NormalizeGroups(update.UserGroups);
     if (newAdmins.Length == 0)
         return Results.BadRequest("At least one administrator group is required.");
 
-    await settings.SaveGroupsAsync(newAdmins, newUsers, cancellationToken);
-    authorization.Update(newAdmins, newUsers);
+    await settings.SaveAdministratorGroupsAsync(newAdmins, cancellationToken);
+    authorization.Update(newAdmins);
     await audit.WriteAsync(context, "authentication-configuration", "success",
         new Dictionary<string, object?>
         {
             ["administratorGroupCount"] = newAdmins.Length,
-            ["userGroupCount"] = newUsers.Length,
             ["restartRequired"] = false,
         }, CancellationToken.None);
     return Results.Ok(new { restartRequired = false });
@@ -492,21 +497,64 @@ app.MapPost("/api/local-admin/login", async (
     var identity = new ClaimsIdentity(LocalAdminAuthenticationScheme);
     identity.AddClaim(new Claim(ClaimTypes.Name, localAdmin.Username));
     identity.AddClaim(new Claim(LocalAdminService.BreakGlassClaimType, "true"));
+    context.Response.Cookies.Delete(SignedOutCookieName);
     await context.SignInAsync(LocalAdminAuthenticationScheme, new ClaimsPrincipal(identity));
 
     await audit.WriteAsync(context, "local-admin-login", "success", cancellationToken: cancellationToken);
     return Results.Ok(new { username = localAdmin.Username });
 }).AllowAnonymous().RequireRateLimiting(LocalAdminLoginPolicy);
 
-app.MapPost("/api/local-admin/logout", async (HttpContext context, AuditLogService audit) =>
+app.MapPost("/api/logout", async (HttpContext context, AuditLogService audit) =>
 {
     if (!IsSafeAdminMutation(context.Request))
         return Results.BadRequest("Sign-out requires HTTPS or a loopback connection and a same-origin request.");
 
     await context.SignOutAsync(LocalAdminAuthenticationScheme);
-    await audit.WriteAsync(context, "local-admin-logout", "success", cancellationToken: CancellationToken.None);
+    context.Response.Cookies.Append(
+        SignedOutCookieName,
+        "1",
+        new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = context.Request.IsHttps,
+            MaxAge = TimeSpan.FromHours(8),
+            IsEssential = true,
+        });
+    await audit.WriteAsync(context, "admin-logout", "success", cancellationToken: CancellationToken.None);
     return Results.Ok();
 }).RequireAuthorization("Administrators");
+
+app.MapPost("/api/windows-login", async (
+    HttpContext context,
+    AuthorizationGroupService authorization,
+    AuditLogService audit) =>
+{
+    if (!IsSafeAdminMutation(context.Request))
+        return Results.BadRequest("Windows sign-in requires HTTPS or a loopback connection and a same-origin request.");
+
+    var windowsPrincipal = context.User.Identity?.IsAuthenticated == true
+        ? context.User
+        : (await context.AuthenticateAsync(NegotiateDefaults.AuthenticationScheme)).Principal;
+    if (windowsPrincipal?.Identity?.IsAuthenticated != true)
+        return Results.Challenge(
+            authenticationSchemes: [NegotiateDefaults.AuthenticationScheme]);
+    if (!authorization.AdministratorGroups.Any(windowsPrincipal.IsInRole))
+    {
+        await audit.WriteAsync(context, "windows-admin-login", "forbidden",
+            cancellationToken: CancellationToken.None);
+        return Results.Forbid();
+    }
+
+    var identity = new ClaimsIdentity(LocalAdminAuthenticationScheme);
+    identity.AddClaim(new Claim(ClaimTypes.Name, windowsPrincipal.Identity.Name ?? "Windows administrator"));
+    identity.AddClaim(new Claim(AdministratorSessionClaimType, "true"));
+    await context.SignInAsync(LocalAdminAuthenticationScheme, new ClaimsPrincipal(identity));
+    context.Response.Cookies.Delete(SignedOutCookieName);
+    await audit.WriteAsync(context, "windows-admin-login", "success",
+        cancellationToken: CancellationToken.None);
+    return Results.Ok();
+}).AllowAnonymous();
 
 app.MapPost("/api/admin/local-admin-password", async (
     LocalAdminPasswordUpdate update,
@@ -530,150 +578,214 @@ app.MapPost("/api/admin/local-admin-password", async (
 }).RequireAuthorization("Administrators");
 
 app.MapPost("/api/convert", async (
-    HttpRequest request,
-    LibreOfficeConversionService converter,
+    HttpContext context,
+    ConversionJobService jobs,
     AuditLogService audit,
     CancellationToken cancellationToken) =>
 {
-    if (!request.HasFormContentType)
+    var request = context.Request;
+    if (!MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType)
+        || !string.Equals(mediaType.MediaType.Value, "multipart/form-data", StringComparison.OrdinalIgnoreCase)
+        || !mediaType.Boundary.HasValue)
         return Results.BadRequest("Expected multipart/form-data with one or more files.");
 
-    var form = await request.ReadFormAsync(cancellationToken);
-    var files = form.Files;
-
-    if (files.Count == 0)
-        return Results.BadRequest("No files were submitted.");
-    if (files.Count > MaxFilesPerRequest)
-        return Results.BadRequest($"Too many files. Maximum is {MaxFilesPerRequest} per request.");
-
-    // Validate everything up front, before touching disk, so a bad file in a batch
-    // fails cheaply instead of after we've already spent a LibreOffice process on
-    // earlier files in the same request.
-    var safeNames = new string[files.Count];
-    for (var i = 0; i < files.Count; i++)
-    {
-        var file = files[i];
-        if (file.Length == 0)
-            return Results.BadRequest($"'{file.FileName}' is empty.");
-        if (file.Length > MaxFileSizeBytes)
-            return Results.BadRequest($"'{file.FileName}' exceeds the {MaxFileSizeBytes / (1024 * 1024)} MB limit.");
-
-        var safeName = Path.GetFileName(file.FileName);
-        if (string.IsNullOrWhiteSpace(safeName)
-            || safeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-            || safeName.EndsWith(' ')
-            || safeName.EndsWith('.')
-            || IsReservedWindowsFileName(safeName))
-            return Results.BadRequest($"'{file.FileName}' has an invalid file name.");
-
-        var ext = Path.GetExtension(safeName);
-        if (!OfficeFormatMap.TryGetTargetFormat(ext, out _))
-            return Results.BadRequest($"'{file.FileName}' has an unsupported extension '{ext}'.");
-
-        safeNames[i] = safeName;
-    }
-
-    var jobDir = Path.Combine(Path.GetTempPath(), "OfficeConverter-jobs", Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(jobDir);
-
-    // Responses below stream converted files straight from disk (see Results.File(path, ...))
-    // rather than buffering them into memory, so cleanup can't happen in a `finally` here -
-    // that would run before the response body is actually written. Deferring to
-    // Response.OnCompleted ties cleanup to when the client has actually finished
-    // receiving the file, and still runs on every exit path (including exceptions).
-    request.HttpContext.Response.OnCompleted(() =>
-    {
-        try { Directory.Delete(jobDir, recursive: true); } catch { /* best effort cleanup */ }
-        return Task.CompletedTask;
-    });
-
+    string? jobDir = null;
     try
     {
-        var convertedPaths = new List<(string DisplayName, string Path)>();
+        var owner = GetPublicConversionOwner(context, createSession: true);
+        using var reservation = jobs.Reserve(owner);
+        jobDir = Path.Combine(Path.GetTempPath(), "OfficeConverter-jobs", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jobDir);
 
-        for (var i = 0; i < files.Count; i++)
+        var inputs = new List<ConversionJobInput>();
+        var totalBytes = 0L;
+        var boundary = HeaderUtilities.RemoveQuotes(mediaType.Boundary).Value!;
+        var reader = new MultipartReader(boundary, request.Body);
+        while (await reader.ReadNextSectionAsync(cancellationToken) is { } section)
         {
-            var file = files[i];
-            var safeName = safeNames[i];
+            if (!ContentDispositionHeaderValue.TryParse(section.ContentDisposition, out var disposition)
+                || !string.Equals(
+                    disposition.DispositionType.Value, "form-data", StringComparison.OrdinalIgnoreCase)
+                || (!disposition.FileName.HasValue && !disposition.FileNameStar.HasValue))
+            {
+                await section.Body.CopyToAsync(Stream.Null, cancellationToken);
+                continue;
+            }
+            if (inputs.Count >= MaxFilesPerRequest)
+                throw new UploadValidationException(
+                    $"Too many files. Maximum is {MaxFilesPerRequest} per request.");
+
+            var submittedName = HeaderUtilities.RemoveQuotes(
+                disposition.FileNameStar.HasValue ? disposition.FileNameStar : disposition.FileName).Value ?? string.Empty;
+            var safeName = Path.GetFileName(submittedName);
+            if (string.IsNullOrWhiteSpace(safeName)
+                || safeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                || safeName.EndsWith(' ')
+                || safeName.EndsWith('.')
+                || IsReservedWindowsFileName(safeName))
+                throw new UploadValidationException($"'{submittedName}' has an invalid file name.");
+
             var ext = Path.GetExtension(safeName);
-            OfficeFormatMap.TryGetTargetFormat(ext, out var targetFormat);
+            if (!OfficeFormatMap.TryGetTargetFormat(ext, out var targetFormat))
+                throw new UploadValidationException(
+                    $"'{submittedName}' has an unsupported extension '{ext}'.");
 
-            var fileScratchDir = Path.Combine(jobDir, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(fileScratchDir);
-            var inputPath = Path.Combine(fileScratchDir, safeName);
+            // A unique disk name prevents source files with the same stem from producing
+            // colliding LibreOffice outputs when several files are converted as one batch.
+            var inputPath = Path.Combine(jobDir, Guid.NewGuid().ToString("N") + ext);
+            var upload = await CopyUploadAsync(
+                section.Body, inputPath, totalBytes, MaxFileSizeBytes, MaxBatchSizeBytes, cancellationToken);
+            totalBytes += upload.Length;
+            if (upload.Length == 0)
+                throw new UploadValidationException($"'{submittedName}' is empty.");
+            if (!OfficeFileSignature.MatchesSupportedContainer(ext, upload.Header))
+                throw new UploadValidationException(
+                    $"'{safeName}' does not contain a recognized legacy Office document.");
 
-            await using (var stream = File.Create(inputPath))
-            {
-                await file.CopyToAsync(stream, cancellationToken);
-            }
-
-            var header = new byte[8];
-            int bytesRead;
-            await using (var verifyStream = File.OpenRead(inputPath))
-            {
-                bytesRead = await verifyStream.ReadAsync(header.AsMemory(0, header.Length), cancellationToken);
-            }
-            if (!OfficeFileSignature.MatchesSupportedContainer(ext, header.AsSpan(0, bytesRead)))
-                return Results.BadRequest($"'{safeName}' does not contain a recognized legacy Office document.");
-
-            try
-            {
-                var convertedPath = await converter.ConvertAsync(inputPath, targetFormat!, cancellationToken);
-                var displayName = Path.GetFileNameWithoutExtension(safeName) + "." + targetFormat;
-                convertedPaths.Add((displayName, convertedPath));
-            }
-            catch (ConversionFailedException ex)
-            {
-                return Results.Problem($"Failed to convert '{safeName}': {ex.Message}", statusCode: 422);
-            }
+            var displayName = Path.GetFileNameWithoutExtension(safeName) + "." + targetFormat;
+            inputs.Add(new ConversionJobInput(displayName, inputPath, targetFormat!));
         }
 
-        if (convertedPaths.Count == 1)
-        {
-            var (displayName, path) = convertedPaths[0];
-            await audit.WriteAsync(request.HttpContext, "conversion", "success",
-                new Dictionary<string, object?> { ["fileCount"] = 1 }, cancellationToken);
-            return Results.File(path, "application/octet-stream", displayName);
-        }
+        if (inputs.Count == 0)
+            throw new UploadValidationException("No files were submitted.");
 
-        var zipPath = Path.Combine(jobDir, "converted-files.zip");
-        using (var zipFileStream = File.Create(zipPath))
-        using (var archive = new ZipArchive(zipFileStream, ZipArchiveMode.Create))
-        {
-            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (displayName, path) in convertedPaths)
-            {
-                archive.CreateEntryFromFile(path, MakeUniqueEntryName(displayName, usedNames));
-            }
-        }
-
-        await audit.WriteAsync(request.HttpContext, "conversion", "success",
-            new Dictionary<string, object?> { ["fileCount"] = convertedPaths.Count }, cancellationToken);
-        return Results.File(zipPath, "application/zip", "converted-files.zip");
+        var job = jobs.Enqueue(reservation, jobDir, inputs);
+        jobDir = null; // Ownership transferred to the background job service.
+        await audit.WriteAsync(context, "conversion-job", "queued",
+            new Dictionary<string, object?> { ["jobId"] = job.Id, ["fileCount"] = inputs.Count },
+            CancellationToken.None);
+        return Results.Accepted($"/api/conversion-jobs/{job.Id}", job);
     }
-    catch (LibreOfficeNotFoundException)
+    catch (UploadValidationException ex)
     {
-        await audit.WriteAsync(request.HttpContext, "conversion", "engine-unavailable",
-            cancellationToken: CancellationToken.None);
-        return Results.Problem("The conversion engine is not available on this server.", statusCode: 503);
+        return Results.BadRequest(ex.Message);
     }
-}).RequireAuthorization("Users").RequireRateLimiting(ConversionConcurrencyPolicy);
+    catch (ConversionQueueFullException)
+    {
+        await audit.WriteAsync(context, "conversion-job", "queue-full",
+            cancellationToken: CancellationToken.None);
+        return Results.Problem(
+            "The conversion queue is full. Try again later.",
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+    catch (ConversionJobLimitException)
+    {
+        await audit.WriteAsync(context, "conversion-job", "user-limit",
+            cancellationToken: CancellationToken.None);
+        return Results.Problem(
+            "You already have an active conversion job. Download or cancel it before submitting another.",
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+    finally
+    {
+        if (jobDir is not null)
+            try { Directory.Delete(jobDir, recursive: true); } catch { /* best effort */ }
+    }
+}).AllowAnonymous().RequireRateLimiting(ConversionConcurrencyPolicy);
+
+app.MapGet("/api/conversion-jobs/{id:guid}", (
+    Guid id,
+    HttpContext context,
+    ConversionJobService jobs) =>
+{
+    var owner = GetPublicConversionOwner(context, createSession: false);
+    var job = jobs.Get(id, owner);
+    return job is null ? Results.NotFound() : Results.Ok(job);
+}).AllowAnonymous();
+
+app.MapGet("/api/conversion-jobs/{id:guid}/download", (
+    Guid id,
+    HttpContext context,
+    ConversionJobService jobs) =>
+{
+    var owner = GetPublicConversionOwner(context, createSession: false);
+    var download = jobs.BeginDownload(id, owner);
+    if (download is null)
+        return Results.NotFound();
+    context.Response.RegisterForDispose(new CallbackDisposable(() => jobs.FinishDownload(id)));
+    return Results.File(download.Path, download.ContentType, download.FileName);
+}).AllowAnonymous();
+
+app.MapDelete("/api/conversion-jobs/{id:guid}", (
+    Guid id,
+    HttpContext context,
+    ConversionJobService jobs) =>
+{
+    var owner = GetPublicConversionOwner(context, createSession: false);
+    return jobs.Cancel(id, owner) ? Results.NoContent() : Results.NotFound();
+}).AllowAnonymous();
 
 app.Run();
 
-static string MakeUniqueEntryName(string desiredName, HashSet<string> usedNames)
+static async Task<UploadedFile> CopyUploadAsync(
+    Stream source,
+    string destination,
+    long existingBatchBytes,
+    long maximumFileBytes,
+    long maximumBatchBytes,
+    CancellationToken cancellationToken)
 {
-    if (usedNames.Add(desiredName))
-        return desiredName;
-
-    var stem = Path.GetFileNameWithoutExtension(desiredName);
-    var ext = Path.GetExtension(desiredName);
-    for (var suffix = 2; ; suffix++)
+    var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+    var header = new byte[8];
+    var length = 0L;
+    var headerLength = 0;
+    try
     {
-        var candidate = $"{stem} ({suffix}){ext}";
-        if (usedNames.Add(candidate))
-            return candidate;
+        await using var output = new FileStream(
+            destination,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            buffer.Length,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        int bytesRead;
+        while ((bytesRead = await source.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            length += bytesRead;
+            if (length > maximumFileBytes)
+                throw new UploadValidationException(
+                    $"A file exceeds the {maximumFileBytes / (1024 * 1024)} MB limit.");
+            if (existingBatchBytes + length > maximumBatchBytes)
+                throw new UploadValidationException(
+                    $"The combined file size exceeds the {maximumBatchBytes / (1024 * 1024)} MB batch limit.");
+            if (headerLength < header.Length)
+            {
+                var copyLength = Math.Min(bytesRead, header.Length - headerLength);
+                buffer.AsSpan(0, copyLength).CopyTo(header.AsSpan(headerLength));
+                headerLength += copyLength;
+            }
+            await output.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+        }
+        return new UploadedFile(length, header.AsSpan(0, headerLength).ToArray());
     }
+    finally
+    {
+        ArrayPool<byte>.Shared.Return(buffer);
+    }
+}
+
+static string GetPublicConversionOwner(HttpContext context, bool createSession)
+{
+    if (context.Request.Cookies.TryGetValue(PublicConversionCookieName, out var existing)
+        && Guid.TryParseExact(existing, "N", out _))
+        return existing;
+
+    if (!createSession)
+        return string.Empty;
+
+    var session = Guid.NewGuid().ToString("N");
+    context.Response.Cookies.Append(
+        PublicConversionCookieName,
+        session,
+        new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = context.Request.IsHttps,
+            MaxAge = TimeSpan.FromHours(8),
+            IsEssential = true,
+        });
+    return session;
 }
 
 static bool IsReservedWindowsFileName(string fileName)
@@ -811,7 +923,7 @@ static string[] NormalizeGroups(string[]? groups) =>
 static string NormalizeBannerMessage(string? message) =>
     new((message ?? string.Empty).Trim().Where(c => !char.IsControl(c) || c is '\n' or '\t').ToArray());
 
-public sealed record AuthenticationSettingsUpdate(string[]? AdminGroups, string[]? UserGroups);
+public sealed record AuthenticationSettingsUpdate(string[]? AdminGroups);
 public sealed record LdapSettingsUpdate(
     bool Enabled,
     string? Host,
@@ -823,3 +935,11 @@ public sealed record LdapSettingsUpdate(
 public sealed record BannerUpdate(string? Message);
 public sealed record LocalAdminLoginRequest(string? Username, string? Password);
 public sealed record LocalAdminPasswordUpdate(string? NewPassword);
+public sealed record UploadedFile(long Length, byte[] Header);
+
+public sealed class UploadValidationException(string message) : Exception(message);
+
+public sealed class CallbackDisposable(Action callback) : IDisposable
+{
+    public void Dispose() => callback();
+}

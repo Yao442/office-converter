@@ -4,10 +4,8 @@ const message = document.getElementById('message');
 const statusList = document.getElementById('status');
 const auditBody = document.getElementById('audit');
 const authenticationForm = document.getElementById('authentication-form');
-const certificateForm = document.getElementById('certificate-form');
 const bannerForm = document.getElementById('banner-form');
 const adminGroupsInput = document.getElementById('admin-groups');
-const userGroupsInput = document.getElementById('user-groups');
 const bannerMessageInput = document.getElementById('banner-message');
 const adminConsole = document.getElementById('admin-console');
 const logoutButton = document.getElementById('logout-button');
@@ -27,6 +25,7 @@ const ldapPassword = document.getElementById('ldap-password');
 const ldapPasswordStatus = document.getElementById('ldap-password-status');
 const localLoginSection = document.getElementById('local-login-section');
 const localLoginForm = document.getElementById('local-login-form');
+const windowsLoginButton = document.getElementById('windows-login-button');
 const localUsernameInput = document.getElementById('local-username');
 const localPasswordInput = document.getElementById('local-password');
 const localAdminUsernameLabel = document.getElementById('local-admin-username');
@@ -49,13 +48,9 @@ async function loadAdminConsole() {
   statusList.replaceChildren();
   auditBody.replaceChildren();
   try {
-    const [statusResponse, auditResponse, bannerResponse, ldapResponse] = await Promise.all([
-      fetch('/api/admin/status'),
-      fetch('/api/admin/audit?limit=100'),
-      fetch('/api/banner'),
-      fetch('/api/admin/ldap')
-    ]);
-
+    // Use one protected request as the authentication gate. Starting several protected
+    // requests in parallel can cause one Windows credential prompt per Negotiate challenge.
+    const statusResponse = await fetch('/api/admin/status');
     if (statusResponse.status === 401) {
       localLoginSection.hidden = false;
       throw new Error('Sign in with the break-glass account to continue.');
@@ -64,14 +59,21 @@ async function loadAdminConsole() {
       localLoginSection.hidden = false;
       throw new Error('Your account is authenticated but is not in an authorized administrator group.');
     }
-    if (!statusResponse.ok || !auditResponse.ok) {
-      throw new Error(`The server returned ${statusResponse.status}/${auditResponse.status}.`);
-    }
+    if (!statusResponse.ok)
+      throw new Error(`The server returned ${statusResponse.status}.`);
+
+    const status = await statusResponse.json();
+    const [auditResponse, bannerResponse, ldapResponse] = await Promise.all([
+      fetch('/api/admin/audit?limit=100'),
+      fetch('/api/banner'),
+      fetch('/api/admin/ldap')
+    ]);
+    if (!auditResponse.ok || !ldapResponse.ok)
+      throw new Error(`The server returned ${auditResponse.status}/${ldapResponse.status}.`);
 
     localLoginSection.hidden = true;
     adminConsole.hidden = false;
-    const status = await statusResponse.json();
-    logoutButton.hidden = !status.isBreakGlassAdmin;
+    logoutButton.hidden = false;
     const events = await auditResponse.json();
     if (bannerResponse.ok) {
       const banner = await bannerResponse.json();
@@ -100,9 +102,8 @@ async function loadAdminConsole() {
     addStatus('Transport', status.https ? 'HTTPS' : 'HTTP — configure a certificate before network exposure',
       status.https ? 'ok' : 'warn');
     addStatus('Authorized AD groups', status.adminGroups.join(', '));
-    addStatus('Converter AD groups', status.userGroups.length ? status.userGroups.join(', ') : 'All authenticated users');
+    addStatus('Converter access', 'Public');
     adminGroupsInput.value = status.adminGroups.join('\n');
-    userGroupsInput.value = status.userGroups.join('\n');
     void validateAdTrust();
 
     for (const event of events) {
@@ -268,8 +269,7 @@ authenticationForm.addEventListener('submit', async event => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        adminGroups: lines(adminGroupsInput.value),
-        userGroups: lines(userGroupsInput.value)
+        adminGroups: lines(adminGroupsInput.value)
       })
     }));
   } catch (error) {
@@ -334,7 +334,11 @@ logoutButton.addEventListener('click', async () => {
   logoutButton.disabled = true;
   logoutButton.textContent = 'Signing out…';
   try {
-    const response = await fetch('/api/local-admin/logout', { method: 'POST' });
+    let response = await fetch('/api/logout', { method: 'POST' });
+    // Older installed servers exposed only the break-glass logout route. Retain this
+    // fallback while an updated browser bundle and backend may overlap during deployment.
+    if (response.status === 404)
+      response = await fetch('/api/local-admin/logout', { method: 'POST' });
     if (!response.ok) {
       throw new Error(`The server returned ${response.status}.`);
     }
@@ -353,6 +357,24 @@ logoutButton.addEventListener('click', async () => {
   } finally {
     logoutButton.disabled = false;
     logoutButton.textContent = 'Sign out';
+  }
+});
+
+windowsLoginButton.addEventListener('click', async () => {
+  windowsLoginButton.disabled = true;
+  const originalText = windowsLoginButton.textContent;
+  windowsLoginButton.textContent = 'Signing in…';
+  try {
+    const response = await fetch('/api/windows-login', { method: 'POST' });
+    if (!response.ok)
+      throw new Error(`The server returned ${response.status}.`);
+    await loadAdminConsole();
+  } catch (error) {
+    message.textContent = `Windows sign-in failed: ${error.message}`;
+    message.className = 'warn';
+  } finally {
+    windowsLoginButton.disabled = false;
+    windowsLoginButton.textContent = originalText;
   }
 });
 
@@ -380,27 +402,6 @@ localAdminPasswordForm.addEventListener('submit', async event => {
     localAdminPasswordForm.reset();
     message.textContent = 'Break-glass password updated.';
     message.className = 'ok';
-  } catch (error) {
-    message.textContent = error.message;
-    message.className = 'warn';
-  } finally {
-    submit.disabled = false;
-    submit.textContent = originalText;
-  }
-});
-
-certificateForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const submit = event.submitter;
-  submit.disabled = true;
-  const originalText = submit.textContent;
-  submit.textContent = 'Installing…';
-  try {
-    await showMutationResult(await fetch('/api/admin/certificate', {
-      method: 'POST',
-      body: new FormData(certificateForm)
-    }));
-    certificateForm.reset();
   } catch (error) {
     message.textContent = error.message;
     message.className = 'warn';

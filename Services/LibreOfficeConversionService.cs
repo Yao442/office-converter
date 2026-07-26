@@ -78,9 +78,21 @@ public class LibreOfficeConversionService
     /// directory; the converted output is written alongside it.
     /// </summary>
     public async Task<string> ConvertAsync(string inputFilePath, string targetFormat, CancellationToken cancellationToken)
+        => (await ConvertBatchAsync([inputFilePath], targetFormat, cancellationToken))[0];
+
+    /// <summary>Converts files sharing one target format in a single LibreOffice process.</summary>
+    public async Task<IReadOnlyList<string>> ConvertBatchAsync(
+        IReadOnlyList<string> inputFilePaths,
+        string targetFormat,
+        CancellationToken cancellationToken)
     {
+        if (inputFilePaths.Count == 0)
+            return [];
         var soffice = _sofficePath.Value;
-        var outputDir = Path.GetDirectoryName(inputFilePath)!;
+        var outputDir = Path.GetDirectoryName(inputFilePaths[0])!;
+        if (inputFilePaths.Any(path =>
+                !string.Equals(Path.GetDirectoryName(path), outputDir, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Batch conversion inputs must share an output directory.", nameof(inputFilePaths));
         var profileDir = Path.Combine(Path.GetTempPath(), "OfficeConverter-profiles", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(profileDir);
         await WriteHardenedUserProfileAsync(profileDir, cancellationToken);
@@ -106,7 +118,8 @@ public class LibreOfficeConversionService
                 startInfo.ArgumentList.Add(targetFormat);
                 startInfo.ArgumentList.Add("--outdir");
                 startInfo.ArgumentList.Add(outputDir);
-                startInfo.ArgumentList.Add(inputFilePath);
+                foreach (var inputFilePath in inputFilePaths)
+                    startInfo.ArgumentList.Add(inputFilePath);
 
                 using var process = new Process { StartInfo = startInfo };
                 process.Start();
@@ -137,15 +150,21 @@ public class LibreOfficeConversionService
                     throw new ConversionFailedException($"LibreOffice conversion failed (exit code {process.ExitCode}).");
                 }
 
-                var expectedOutput = Path.Combine(outputDir, Path.GetFileNameWithoutExtension(inputFilePath) + "." + targetFormat);
-                if (!File.Exists(expectedOutput))
+                var expectedOutputs = inputFilePaths
+                    .Select(path => Path.Combine(
+                        outputDir,
+                        Path.GetFileNameWithoutExtension(path) + "." + targetFormat))
+                    .ToArray();
+                if (expectedOutputs.Any(path => !File.Exists(path)))
                 {
-                    _logger.LogWarning("Expected output not found at {Path}. stdout: {StdOut} stderr: {StdErr}",
-                        expectedOutput, stdOut, stdErr);
-                    throw new ConversionFailedException("Conversion completed but the output file was not produced.");
+                    _logger.LogWarning(
+                        "One or more expected outputs were not produced. stdout: {StdOut} stderr: {StdErr}",
+                        stdOut, stdErr);
+                    throw new ConversionFailedException(
+                        "Conversion completed but one or more output files were not produced.");
                 }
 
-                return expectedOutput;
+                return expectedOutputs;
             }
             finally
             {

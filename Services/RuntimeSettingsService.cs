@@ -36,16 +36,14 @@ public sealed class RuntimeSettingsService
         }, cancellationToken);
     }
 
-    public async Task SaveGroupsAsync(
+    public async Task SaveAdministratorGroupsAsync(
         string[] adminGroups,
-        string[] userGroups,
         CancellationToken cancellationToken)
     {
         await UpdateAsync(settings =>
         {
             var authentication = GetOrCreateObject(settings, "Authentication");
             authentication["AdminGroups"] = JsonSerializer.SerializeToNode(adminGroups);
-            authentication["UserGroups"] = JsonSerializer.SerializeToNode(userGroups);
         }, cancellationToken);
     }
 
@@ -215,13 +213,11 @@ public sealed class RuntimeSettingsService
             {
                 ["AdminGroups"] = JsonSerializer.SerializeToNode(
                     _configuration.GetSection("Authentication:AdminGroups").Get<string[]>() ?? []),
-                ["UserGroups"] = JsonSerializer.SerializeToNode(
-                    _configuration.GetSection("Authentication:UserGroups").Get<string[]>() ?? []),
             },
             ["Server"] = new JsonObject
             {
-                ["HttpPort"] = _configuration.GetValue("Server:HttpPort", 5000),
-                ["HttpsPort"] = _configuration.GetValue("Server:HttpsPort", 5443),
+                ["HttpPort"] = _configuration.GetValue("Server:HttpPort", 80),
+                ["HttpsPort"] = _configuration.GetValue("Server:HttpsPort", 443),
                 ["CertificateThumbprint"] = _configuration["Server:CertificateThumbprint"],
                 ["RedirectToHttps"] = _configuration.GetValue("Server:RedirectToHttps", false),
                 ["DataDirectory"] = _configuration["Server:DataDirectory"] ?? "data",

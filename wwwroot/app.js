@@ -101,12 +101,49 @@ function renderFileList() {
     : 'Convert selected file';
 }
 
+function delay(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+async function responseError(response) {
+  if (response.status === 401)
+    return 'Windows authentication is required. Sign in with your domain account.';
+  const body = await response.json().catch(() => null);
+  return body?.detail ?? body?.title ?? `Server returned ${response.status}`;
+}
+
+async function waitForJob(job) {
+  let pollDelay = 1000;
+  for (;;) {
+    if (job.status === 'completed') return job;
+    if (job.status === 'failed' || job.status === 'cancelled')
+      throw new Error(job.error || `The conversion was ${job.status}.`);
+    message.textContent = job.status === 'running'
+      ? 'Converting your files…'
+      : 'Your conversion is queued…';
+    await delay(pollDelay);
+    pollDelay = Math.min(5000, Math.round(pollDelay * 1.5));
+    const response = await fetch(`/api/conversion-jobs/${job.id}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(await responseError(response));
+    job = await response.json();
+  }
+}
+
+function downloadJob(job) {
+  const download = document.createElement('a');
+  download.href = `/api/conversion-jobs/${job.id}/download`;
+  download.download = '';
+  document.body.appendChild(download);
+  download.click();
+  download.remove();
+}
+
 convertBtn.addEventListener('click', async () => {
   if (selectedFiles.length === 0) return;
   convertBtn.disabled = true;
-  convertBtn.textContent = 'Converting…';
+  convertBtn.textContent = 'Uploading…';
   dropzone.setAttribute('aria-busy', 'true');
-  message.textContent = 'Converting...';
+  message.textContent = 'Uploading files…';
   message.className = 'message';
 
   const formData = new FormData();
@@ -114,40 +151,14 @@ convertBtn.addEventListener('click', async () => {
 
   try {
     const response = await fetch('/api/convert', { method: 'POST', body: formData });
-    if (response.status === 401) {
-      throw new Error('Windows authentication is required. Sign in with your domain account.');
-    }
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(text || `Server returned ${response.status}`);
-    }
-
-    const disposition = response.headers.get('Content-Disposition') || '';
-    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const plainMatch = disposition.match(/(?:^|;\s*)filename=(?:"([^"]*)"|([^;]*))/i);
-    let filename = plainMatch ? (plainMatch[1] ?? plainMatch[2]).trim() : 'converted-files';
-    if (utf8Match) {
-      try {
-        filename = decodeURIComponent(utf8Match[1]);
-      } catch {
-        // Keep the plain filename if the extended value is malformed.
-      }
-    }
-
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const download = document.createElement('a');
-    download.href = url;
-    download.download = filename;
-    document.body.appendChild(download);
-    download.click();
-    download.remove();
-    URL.revokeObjectURL(url);
-
-    message.textContent = `Done. Downloaded ${filename}.`;
-    message.className = 'message ok';
+    if (!response.ok) throw new Error(await responseError(response));
+    let job = await response.json();
     selectedFiles = [];
     renderFileList();
+    job = await waitForJob(job);
+    downloadJob(job);
+    message.textContent = 'Done. Your converted file is downloading.';
+    message.className = 'message ok';
   } catch (error) {
     message.textContent = `Conversion failed: ${error.message}`;
     message.className = 'message err';

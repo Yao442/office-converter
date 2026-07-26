@@ -26,6 +26,7 @@
         <div class="field"><label for="local-password">Password</label><input id="local-password" name="password" type="password" autocomplete="current-password" required /></div>
         <div class="form-actions"><button class="button" type="submit">Sign in</button></div>
       </form>
+      <div class="form-actions"><button id="windows-login-button" class="button secondary" type="button">Sign in with Windows</button></div>
     </div>
   </section>
   <div id="admin-console" class="admin-grid" hidden>
@@ -33,10 +34,9 @@
     <section class="panel">
       <div class="panel-header"><h2>AD authorization</h2></div>
       <div class="panel-body">
-        <p class="hint">Use one group per line in <code>DOMAIN\Group</code> form. Empty user groups permit every authenticated domain user. Saved changes apply immediately.</p>
+        <p class="hint">Use one group per line in <code>DOMAIN\Group</code> form. These groups control access to this administrator console. Saved changes apply immediately.</p>
         <form id="authentication-form">
           <div class="field"><label for="admin-groups">Administrator groups</label><textarea id="admin-groups" rows="4" required></textarea></div>
-          <div class="field"><label for="user-groups">Converter user groups</label><textarea id="user-groups" rows="4"></textarea></div>
           <div class="form-actions"><button class="button" type="submit">Save authorization</button></div>
         </form>
       </div>
@@ -73,12 +73,7 @@
     <section class="panel">
       <div class="panel-header"><h2>HTTPS certificate</h2></div>
       <div class="panel-body">
-        <p class="hint">Upload a password-protected PFX locally over HTTP or through an existing HTTPS connection. The password is never saved.</p>
-        <form id="certificate-form">
-          <div class="field"><label for="certificate">PFX certificate</label><input id="certificate" name="certificate" type="file" accept=".pfx,.p12" required /></div>
-          <div class="field"><label for="password">PFX password</label><input id="password" name="password" type="password" autocomplete="off" /></div>
-          <div class="form-actions"><button class="button" type="submit">Install and enable HTTPS</button></div>
-        </form>
+        <p class="hint">HTTPS certificates are managed by IIS. Import the certificate into Local Computer/Personal, then add an HTTPS binding to the OfficeConverter site in IIS Manager.</p>
       </div>
     </section>
     <section class="panel">

@@ -13,29 +13,35 @@ Supported conversions are `.doc` to `.docx`, `.dot` to `.dotx`, `.xls` to
 
 1. Extract the ZIP to a permanent local directory.
 2. From an elevated PowerShell prompt in that directory, run
-   `.\install-service.ps1`.
-3. On the server itself, open `http://localhost:5000/admin.html`.
-4. Set the exact AD groups allowed to administer and use the converter.
-5. Create the DNS record for the server name.
-6. Register the HTTP SPN for the service identity if clients use a DNS alias:
-   `setspn -S HTTP/converter.example.com DOMAIN\ServiceAccount`.
-7. Upload a password-protected PFX in the admin console and restart the service.
-   HTTPS listens on port 5443 and HTTP redirects to it after activation.
+   `.\install-prerequisites.ps1`.
+3. Reboot if the script reports that Windows requires it.
+4. Run `.\install-iis.ps1`.
+5. On the server itself, open `http://localhost/admin.html`.
+6. Set the exact AD groups allowed to administer the converter.
+7. Create the DNS record for the server name.
+8. Import the TLS certificate into Local Computer/Personal and add an HTTPS
+   binding for the site in IIS.
 
-The default service identity is Network Service. For a domain service account,
-run `.\install-service.ps1 -ServiceAccount DOMAIN\ServiceAccount`; the script
-prompts securely for its password. Use a group-managed service account where
-your Windows policy and service provisioning support one.
-
-Do not expose the initial HTTP listener beyond a trusted administration network.
-Certificate upload over HTTP is accepted only from a loopback connection.
+The prerequisite script installs the IIS role, Windows Authentication, IIS
+Manager, and the Microsoft .NET 8 Hosting Bundle. The IIS installer then creates
+an always-running, no-managed-code application pool, grants its identity access
+to application data, and configures the site to start automatically after a
+reboot. IIS owns ports 80 and 443 and manages the TLS certificate.
 
 ## Authentication and authorization
 
-The server uses Windows Integrated Authentication (Negotiate/Kerberos or NTLM);
-it does not collect or store AD passwords. `Authentication:AdminGroups` controls
-the admin console. `Authentication:UserGroups` controls conversion access; an
-empty user-group list permits all authenticated domain users.
+The converter page is public and does not require authentication. Conversion jobs
+are isolated by an HTTP-only browser session cookie. Windows Integrated
+Authentication (Negotiate/Kerberos or NTLM) protects the administrator console;
+the application does not collect or store AD passwords.
+`Authentication:AdminGroups` controls administrator access.
+
+The admin center always requires authentication and loads its protected features
+only after one authentication-gate request succeeds.
+
+Admin logout clears any break-glass session and suppresses automatic Windows
+re-authentication with an HTTP-only sign-out cookie. The administrator must choose
+**Sign in with Windows** before the browser will negotiate Windows credentials again.
 
 For Kerberos through a load balancer or reverse proxy, terminate Windows
 authentication in a supported configuration and preserve the authenticated
@@ -45,20 +51,27 @@ identity. A generic proxy cannot simply forward a Negotiate challenge.
 
 - Every conversion runs with an isolated LibreOffice profile and macros disabled.
 - Upload type, signature, file count, size, process concurrency, and execution
-  time are bounded.
+  time are bounded. A batch is limited to 200 MB, four uploads may be admitted
+  concurrently, and each user may own one active conversion job.
+- Conversion requests enter a bounded in-memory queue and run on background
+  workers. Documents use temporary local files only; completed results expire
+  after 30 minutes, the default queue holds 20 jobs, and queued jobs do not
+  survive a service restart.
 - Audit logs contain user, source address, outcome, request ID, and counts, but
   no document names or contents. Daily files are retained for 90 days by default.
 - Administrative changes require same-origin browser requests and either HTTPS
   or a loopback connection.
-- PFX passwords are not persisted. Certificates are imported into the Windows
-  Current User certificate store of the service identity.
+- TLS certificates and bindings are managed in IIS and the Local Computer
+  certificate store.
 - Protect the installation directory from modification by ordinary users and
   forward audit files to your central SIEM for tamper-resistant retention.
+- The installer grants the IIS application-pool identity write access to the
+  `data` directory because it contains configuration and audit data.
 - Use endpoint protection and OS sandboxing appropriate for a native parser that
   processes untrusted documents.
 
-Settings written by the admin console are stored in `runtime-settings.json` and
-take effect after a service restart. The health endpoint is `/api/health`.
+Settings written by the admin console are stored in `data/runtime-settings.json`.
+The health endpoint is `/api/health`.
 
 ## Build and package
 

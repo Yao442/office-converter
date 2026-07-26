@@ -61,7 +61,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE."
 }
 
-foreach ($unwantedName in @("appsettings.Development.json", "NuGet.Config", "web.config")) {
+foreach ($unwantedName in @("appsettings.Development.json", "NuGet.Config")) {
     $unwantedPath = Join-Path $publishDirectory $unwantedName
     if (Test-Path -LiteralPath $unwantedPath) {
         Remove-Item -LiteralPath $unwantedPath -Force
@@ -71,6 +71,32 @@ foreach ($unwantedName in @("appsettings.Development.json", "NuGet.Config", "web
 if (Get-ChildItem -LiteralPath $publishDirectory -Filter "*.pdb" -File) {
     throw "Debug symbols were found in the release output."
 }
+foreach ($requiredName in @(
+        "OfficeConverter.exe",
+        "web.config",
+        "install-iis.ps1",
+        "install-prerequisites.ps1",
+        "appsettings.json",
+        "wwwroot\index.html",
+        "wwwroot\admin.html")) {
+    $requiredPath = Join-Path $publishDirectory $requiredName
+    if (!(Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+        throw "Required deployment file '$requiredName' is missing from the release output."
+    }
+}
+if (Test-Path -LiteralPath (Join-Path $publishDirectory "data")) {
+    throw "Runtime data must not be included in the deployment package."
+}
+
+$webConfig = Get-Content -LiteralPath (Join-Path $publishDirectory "web.config") -Raw
+if ($webConfig -notmatch 'AspNetCoreModuleV2' -or
+    $webConfig -notmatch 'hostingModel="OutOfProcess"') {
+    throw "The generated web.config is not configured for IIS out-of-process hosting."
+}
+[void][ScriptBlock]::Create(
+    (Get-Content -LiteralPath (Join-Path $publishDirectory "install-iis.ps1") -Raw))
+[void][ScriptBlock]::Create(
+    (Get-Content -LiteralPath (Join-Path $publishDirectory "install-prerequisites.ps1") -Raw))
 
 $resolvedLibreOfficeRoot = [IO.Path]::GetFullPath($LibreOfficeRoot)
 $sofficePath = Join-Path $resolvedLibreOfficeRoot "program\soffice.exe"
@@ -79,6 +105,9 @@ if (!(Test-Path -LiteralPath $sofficePath -PathType Leaf)) {
 }
 $bundledLibreOffice = Join-Path $publishDirectory "libreoffice"
 Copy-Item -LiteralPath $resolvedLibreOfficeRoot -Destination $bundledLibreOffice -Recurse
+if (!(Test-Path -LiteralPath (Join-Path $bundledLibreOffice "program\soffice.exe") -PathType Leaf)) {
+    throw "The LibreOffice executable was not copied into the deployment package."
+}
 
 $autogenInput = Join-Path (Split-Path $resolvedLibreOfficeRoot -Parent) "autogen.input"
 if (Test-Path -LiteralPath $autogenInput -PathType Leaf) {

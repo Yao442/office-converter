@@ -18,6 +18,7 @@ public sealed class AuditLogService
     private readonly string _auditDirectory;
     private readonly int _retentionDays;
     private readonly ILogger<AuditLogService> _logger;
+    private DateOnly _lastCleanupDate;
 
     public AuditLogService(IConfiguration configuration, IHostEnvironment environment, ILogger<AuditLogService> logger)
     {
@@ -56,7 +57,15 @@ public sealed class AuditLogService
             await _writeLock.WaitAsync(cancellationToken);
             lockAcquired = true;
             await File.AppendAllTextAsync(auditPath, line, cancellationToken);
-            DeleteExpiredLogs();
+
+            // Expired-log cleanup only needs to happen once a day, not on every write -
+            // this piggybacks on whichever write is first to land after UTC midnight.
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            if (_lastCleanupDate != today)
+            {
+                DeleteExpiredLogs();
+                _lastCleanupDate = today;
+            }
         }
         catch (Exception ex)
         {
