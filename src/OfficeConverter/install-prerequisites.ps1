@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [string]$HostingBundleVersion = "8.0.27",
-    [switch]$ForceHostingBundleInstall
+    [switch]$ForceHostingBundleInstall,
+    [string]$VCRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+    [switch]$ForceVCRedistInstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -113,6 +115,48 @@ if (!(Test-Path -LiteralPath $ancmPath -PathType Leaf)) {
     throw "The ASP.NET Core IIS Hosting Module was not found after installation."
 }
 
+$vcRuntimeDllPath = Join-Path $env:WINDIR "System32\vcruntime140.dll"
+$vcRuntimeDll1Path = Join-Path $env:WINDIR "System32\msvcp140.dll"
+if (!(Test-Path -LiteralPath $vcRuntimeDllPath -PathType Leaf) -or
+    !(Test-Path -LiteralPath $vcRuntimeDll1Path -PathType Leaf) -or
+    $ForceVCRedistInstall) {
+    $vcInstallerPath = Join-Path $env:TEMP "OfficeConverter-vc_redist.x64.exe"
+    try {
+        Write-Host "Downloading the Microsoft Visual C++ Redistributable (required by the bundled LibreOffice conversion engine)..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $VCRedistUrl -OutFile $vcInstallerPath -UseBasicParsing
+
+        $signature = Get-AuthenticodeSignature -LiteralPath $vcInstallerPath
+        if ($signature.Status -ne "Valid" -or
+            $signature.SignerCertificate.Subject -notlike "CN=Microsoft Corporation,*") {
+            throw "The Visual C++ Redistributable installer does not have a valid Microsoft Corporation signature."
+        }
+
+        Write-Host "Installing the Microsoft Visual C++ Redistributable..."
+        $vcInstaller = Start-Process `
+            -FilePath $vcInstallerPath `
+            -ArgumentList "/install", "/quiet", "/norestart" `
+            -Wait `
+            -PassThru `
+            -WindowStyle Hidden
+        # 1638/5100: a newer or equal version is already installed - treat as success.
+        if ($vcInstaller.ExitCode -notin @(0, 1638, 3010, 5100)) {
+            throw "The Visual C++ Redistributable installer failed with exit code $($vcInstaller.ExitCode)."
+        }
+        if ($vcInstaller.ExitCode -eq 3010) {
+            $restartRequired = $true
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $vcInstallerPath -PathType Leaf) {
+            Remove-Item -LiteralPath $vcInstallerPath -Force
+        }
+    }
+}
+else {
+    Write-Host "The Visual C++ Redistributable is already installed."
+}
+
 Set-Service -Name W3SVC -StartupType Automatic
 if ((Get-Service -Name W3SVC).Status -ne "Running") {
     Start-Service -Name W3SVC
@@ -131,5 +175,6 @@ else {
     IISInstalled = $true
     WindowsAuthenticationInstalled = $true
     AspNetCoreHostingModuleInstalled = $true
+    VCRedistInstalled = $true
     RestartRequired = $restartRequired
 }
