@@ -2,6 +2,7 @@ bin/
 obj/
 artifacts/
 data/
+work/
 runtime-settings.json
 runtime-settings.json.tmp
 .vs/
@@ -10,3 +11,5 @@ runtime-settings.json.tmp
 *.pfx
 *.p12
 *local-admin-initial-password*
+/tools/
+/.claude/

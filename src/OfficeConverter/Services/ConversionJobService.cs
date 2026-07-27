@@ -299,7 +299,7 @@ public sealed class ConversionJobService : BackgroundService
             foreach (var pair in _jobs)
             {
                 var job = pair.Value;
-                if (job.CompletedAt is not { } completed || completed > cutoff)
+                if (!TryMarkExpired(job, cutoff))
                     continue;
                 if (_jobs.TryRemove(pair.Key, out _))
                 {
@@ -309,6 +309,19 @@ public sealed class ConversionJobService : BackgroundService
                 }
             }
             RetryCleanup();
+        }
+    }
+
+    private static bool TryMarkExpired(ConversionJob job, DateTimeOffset cutoff)
+    {
+        lock (job.Sync)
+        {
+            if (job.Status == JobStatus.Downloading
+                || job.CompletedAt is not { } completed
+                || completed > cutoff)
+                return false;
+            job.Status = JobStatus.Expired;
+            return true;
         }
     }
 
@@ -372,21 +385,23 @@ public sealed class ConversionJobService : BackgroundService
 
     private void RetryCleanup()
     {
-        const int MaxRetries = 100;
         foreach (var pair in _cleanupRetries)
         {
             if (TryDeleteDirectory(pair.Key))
             {
                 _cleanupRetries.TryRemove(pair.Key, out _);
             }
-            else if (pair.Value >= MaxRetries)
-            {
-                _cleanupRetries.TryRemove(pair.Key, out _);
-                _logger.LogWarning("Giving up cleanup of {Path} after {MaxRetries} attempts.", pair.Key, MaxRetries);
-            }
             else
             {
-                _cleanupRetries[pair.Key] = pair.Value + 1;
+                var attempts = pair.Value + 1;
+                _cleanupRetries[pair.Key] = attempts;
+                if (attempts % 100 == 0)
+                {
+                    _logger.LogWarning(
+                        "Cleanup of {Path} is still blocked after {Attempts} attempts; retries will continue.",
+                        pair.Key,
+                        attempts);
+                }
             }
         }
     }
@@ -407,7 +422,7 @@ public sealed class ConversionJobService : BackgroundService
         try { File.Delete(path); } catch { /* The containing directory cleanup will retry. */ }
     }
 
-    private enum JobStatus { Queued, Running, Completed, Downloading, Failed, Cancelled }
+    private enum JobStatus { Queued, Running, Completed, Downloading, Failed, Cancelled, Expired }
 
     public sealed class ConversionJobReservation : IDisposable
     {

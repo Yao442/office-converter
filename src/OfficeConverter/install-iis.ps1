@@ -20,6 +20,9 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($HttpsPort -lt 1 -or $HttpsPort -gt 65535) {
     throw "HttpsPort must be between 1 and 65535."
 }
+if ($WorkerServiceName -notmatch '^[A-Za-z0-9_.-]{1,80}$') {
+    throw "WorkerServiceName contains unsupported characters."
+}
 $normalizedThumbprint = $CertificateThumbprint -replace '[^0-9A-Fa-f]', ''
 if ($normalizedThumbprint.Length -ne 40) {
     throw "CertificateThumbprint must be a 40-character SHA-1 certificate thumbprint."
@@ -159,6 +162,26 @@ if (!(Test-Path -LiteralPath (Join-Path $libreOfficePath "program\soffice.exe") 
     /T /C | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to grant the conversion worker access to LibreOffice."
+}
+$blockedPrograms = @(
+    (Join-Path $libreOfficePath "program\soffice.exe"),
+    (Join-Path $libreOfficePath "program\soffice.bin")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+foreach ($blockedProgram in $blockedPrograms) {
+    $programName = [IO.Path]::GetFileName($blockedProgram)
+    $programRuleName = $programName -replace '[^A-Za-z0-9_-]', '-'
+    $ruleName = "OfficeConverter-$WorkerServiceName-Block-$programRuleName-Outbound"
+    $existingRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    if ($existingRule) {
+        Remove-NetFirewallRule -Name $ruleName
+    }
+    New-NetFirewallRule `
+        -Name $ruleName `
+        -DisplayName "Office Converter: block $programName outbound network access" `
+        -Direction Outbound `
+        -Program $blockedProgram `
+        -Action Block `
+        -Profile Any | Out-Null
 }
 & icacls.exe $workPath /inheritance:r /T /C | Out-Null
 if ($LASTEXITCODE -ne 0) {
