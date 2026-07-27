@@ -11,12 +11,12 @@ public sealed class AuthorizationGroupService
 
     public AuthorizationGroupService(string[] administratorGroups)
     {
-        _snapshot = new GroupSnapshot(administratorGroups);
+        _snapshot = new GroupSnapshot(administratorGroups.ToArray());
     }
 
-    public string[] AdministratorGroups => Volatile.Read(ref _snapshot).AdministratorGroups;
+    public string[] AdministratorGroups => Volatile.Read(ref _snapshot).AdministratorGroups.ToArray();
     public void Update(string[] administratorGroups) =>
-        Volatile.Write(ref _snapshot, new GroupSnapshot(administratorGroups));
+        Volatile.Write(ref _snapshot, new GroupSnapshot(administratorGroups.ToArray()));
 
     private sealed record GroupSnapshot(string[] AdministratorGroups);
 }

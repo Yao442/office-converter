@@ -23,10 +23,16 @@ public sealed class LocalAdminService
     private readonly string _credentialsPath;
     private readonly string _initialPasswordPath;
     private readonly ILogger<LocalAdminService> _logger;
+    private readonly AdminSessionVersionService _adminSessions;
 
-    public LocalAdminService(IConfiguration configuration, IHostEnvironment environment, ILogger<LocalAdminService> logger)
+    public LocalAdminService(
+        IConfiguration configuration,
+        IHostEnvironment environment,
+        ILogger<LocalAdminService> logger,
+        AdminSessionVersionService adminSessions)
     {
         _logger = logger;
+        _adminSessions = adminSessions;
         Username = configuration["LocalAdmin:Username"] is { Length: > 0 } configured
             ? configured
             : "breakglass-admin";
@@ -52,8 +58,6 @@ public sealed class LocalAdminService
                 return;
 
             var password = GenerateRandomPassword();
-            await WriteCredentialAsync(PasswordHashing.Hash(password), cancellationToken);
-
             var notice =
                 $"""
                 Office Converter break-glass administrator account
@@ -61,14 +65,23 @@ public sealed class LocalAdminService
                 Username: {Username}
                 Password: {password}
 
-                This password is shown here ONE TIME ONLY and is never stored in
-                plaintext anywhere, including in this application's own logs or config.
-                Sign in from the admin console and change it immediately, then delete
-                this file.
+                This is the only plaintext copy of the initial password. The data
+                directory is restricted to administrators and the application identity.
+                Sign in from the admin console, change the password immediately, and
+                then delete this file.
 
                 Generated: {DateTimeOffset.UtcNow:u}
                 """;
             await File.WriteAllTextAsync(_initialPasswordPath, notice, cancellationToken);
+            try
+            {
+                await WriteCredentialAsync(PasswordHashing.Hash(password), cancellationToken);
+            }
+            catch
+            {
+                try { File.Delete(_initialPasswordPath); } catch { /* Preserve the provisioning failure. */ }
+                throw;
+            }
 
             _logger.LogWarning(
                 "Break-glass administrator account created (username: {Username}). " +
@@ -107,6 +120,7 @@ public sealed class LocalAdminService
         try
         {
             await WriteCredentialAsync(PasswordHashing.Hash(newPassword), cancellationToken);
+            _adminSessions.InvalidateAll();
             // The one-time file is meaningless once a real password has been set.
             try { File.Delete(_initialPasswordPath); } catch { /* best effort */ }
         }
@@ -121,11 +135,22 @@ public sealed class LocalAdminService
     private async Task WriteCredentialAsync(string passwordHash, CancellationToken cancellationToken)
     {
         var temporaryPath = _credentialsPath + ".tmp";
-        await File.WriteAllTextAsync(
-            temporaryPath,
-            JsonSerializer.Serialize(new StoredCredential(passwordHash)),
-            cancellationToken);
-        File.Move(temporaryPath, _credentialsPath, overwrite: true);
+        try
+        {
+            await File.WriteAllTextAsync(
+                temporaryPath,
+                JsonSerializer.Serialize(new StoredCredential(passwordHash)),
+                cancellationToken);
+            if (File.Exists(_credentialsPath))
+                File.Replace(temporaryPath, _credentialsPath, null);
+            else
+                File.Move(temporaryPath, _credentialsPath);
+        }
+        catch
+        {
+            try { File.Delete(temporaryPath); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     private async Task<StoredCredential?> ReadCredentialAsync(CancellationToken cancellationToken)

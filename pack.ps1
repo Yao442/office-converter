@@ -12,6 +12,7 @@ if ($Runtime -notmatch '^[a-z0-9][a-z0-9.-]*$') {
 
 $projectRoot = $PSScriptRoot
 $projectFile = Join-Path $projectRoot "OfficeConverter.csproj"
+$workerProjectFile = Join-Path (Split-Path $projectRoot -Parent) "OfficeConverter.Worker\OfficeConverter.Worker.csproj"
 $artifactsRoot = Join-Path $projectRoot "artifacts"
 $publishRoot = Join-Path $artifactsRoot "publish"
 
@@ -61,6 +62,29 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE."
 }
 
+$workerPublishDirectory = Join-Path $artifactsRoot "worker-publish"
+if (Test-Path -LiteralPath $workerPublishDirectory) {
+    Remove-Item -LiteralPath $workerPublishDirectory -Recurse -Force
+}
+New-Item -ItemType Directory -Path $workerPublishDirectory -Force | Out-Null
+& $dotnet publish $workerProjectFile `
+    --configuration $Configuration `
+    --runtime $Runtime `
+    --self-contained true `
+    --output $workerPublishDirectory `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:EnableCompressionInSingleFile=true
+if ($LASTEXITCODE -ne 0) {
+    throw "Conversion-worker publish failed with exit code $LASTEXITCODE."
+}
+$workerExecutable = Join-Path $workerPublishDirectory "OfficeConverter.Worker.exe"
+if (!(Test-Path -LiteralPath $workerExecutable -PathType Leaf)) {
+    throw "The isolated conversion-worker executable was not published."
+}
+Copy-Item -LiteralPath $workerExecutable -Destination $publishDirectory
+Remove-Item -LiteralPath $workerPublishDirectory -Recurse -Force
+
 foreach ($unwantedName in @("appsettings.Development.json", "NuGet.Config")) {
     $unwantedPath = Join-Path $publishDirectory $unwantedName
     if (Test-Path -LiteralPath $unwantedPath) {
@@ -73,6 +97,7 @@ if (Get-ChildItem -LiteralPath $publishDirectory -Filter "*.pdb" -File) {
 }
 foreach ($requiredName in @(
         "OfficeConverter.exe",
+        "OfficeConverter.Worker.exe",
         "web.config",
         "install-iis.ps1",
         "install-prerequisites.ps1",
@@ -86,6 +111,9 @@ foreach ($requiredName in @(
 }
 if (Test-Path -LiteralPath (Join-Path $publishDirectory "data")) {
     throw "Runtime data must not be included in the deployment package."
+}
+if (Test-Path -LiteralPath (Join-Path $publishDirectory "work")) {
+    throw "Conversion work files must not be included in the deployment package."
 }
 
 $webConfig = Get-Content -LiteralPath (Join-Path $publishDirectory "web.config") -Raw

@@ -11,6 +11,7 @@ public static class PasswordHashing
     private const int SaltSizeBytes = 16;
     private const int HashSizeBytes = 32;
     private const int Iterations = 210_000; // OWASP-recommended floor for PBKDF2-HMAC-SHA256 (2023+).
+    private const int MinAcceptedIterations = 100_000; // Reject hashes with fewer iterations than this.
     private static readonly HashAlgorithmName Algorithm = HashAlgorithmName.SHA256;
 
     public static string Hash(string password)
@@ -23,7 +24,7 @@ public static class PasswordHashing
     public static bool Verify(string password, string encodedHash)
     {
         var parts = encodedHash.Split('.', 3);
-        if (parts.Length != 3 || !int.TryParse(parts[0], out var iterations) || iterations <= 0)
+        if (parts.Length != 3 || !int.TryParse(parts[0], out var iterations) || iterations < MinAcceptedIterations)
             return false;
 
         byte[] salt, expected;

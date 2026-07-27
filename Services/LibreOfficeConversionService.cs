@@ -19,25 +19,31 @@ public class ConversionFailedException : Exception
 /// profile lock, and overall concurrency is capped since headless soffice instances
 /// are heavy.
 /// </summary>
-public class LibreOfficeConversionService
+public sealed class LibreOfficeEngine
 {
-    private readonly IHostEnvironment _environment;
-    private readonly ILogger<LibreOfficeConversionService> _logger;
+    private readonly string _contentRoot;
+    private readonly string? _configuredExecutablePath;
+    private readonly ILogger<LibreOfficeEngine> _logger;
     private readonly SemaphoreSlim _concurrencyLimiter;
     private readonly Lazy<string> _sofficePath;
+    private readonly TimeSpan _conversionTimeout;
 
-    public LibreOfficeConversionService(
-        IConfiguration configuration,
-        IHostEnvironment environment,
-        ILogger<LibreOfficeConversionService> logger)
+    public LibreOfficeEngine(
+        string contentRoot,
+        string? configuredExecutablePath,
+        int maxConcurrency,
+        TimeSpan conversionTimeout,
+        ILogger<LibreOfficeEngine> logger)
     {
         _logger = logger;
-        _environment = environment;
-        _sofficePath = new Lazy<string>(() => ResolveSofficePath(configuration, _environment));
-
-        var maxConcurrency = configuration.GetValue("LibreOffice:MaxConcurrentConversions", 2);
+        _contentRoot = contentRoot;
+        _configuredExecutablePath = configuredExecutablePath;
+        _sofficePath = new Lazy<string>(ResolveSofficePath);
         if (maxConcurrency < 1) maxConcurrency = 1;
         _concurrencyLimiter = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+        _conversionTimeout = conversionTimeout > TimeSpan.Zero
+            ? conversionTimeout
+            : TimeSpan.FromMinutes(3);
     }
 
     public bool IsAvailable
@@ -49,15 +55,15 @@ public class LibreOfficeConversionService
         }
     }
 
-    private static string ResolveSofficePath(IConfiguration configuration, IHostEnvironment environment)
+    private string ResolveSofficePath()
     {
-        var configured = configuration["LibreOffice:ExecutablePath"];
-        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
-            return configured;
+        if (!string.IsNullOrWhiteSpace(_configuredExecutablePath)
+            && File.Exists(_configuredExecutablePath))
+            return _configuredExecutablePath;
 
         string[] candidates =
         [
-            Path.Combine(environment.ContentRootPath, "libreoffice", "program", "soffice.exe"),
+            Path.Combine(_contentRoot, "libreoffice", "program", "soffice.exe"),
             @"C:\Program Files\LibreOffice\program\soffice.exe",
             @"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
         ];
@@ -128,7 +134,7 @@ public class LibreOfficeConversionService
                 var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
 
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(TimeSpan.FromMinutes(3));
+                timeoutCts.CancelAfter(_conversionTimeout);
                 try
                 {
                     await process.WaitForExitAsync(timeoutCts.Token);
@@ -136,8 +142,12 @@ public class LibreOfficeConversionService
                 catch (OperationCanceledException)
                 {
                     await TryKillAndWaitAsync(process);
+                    // Drain stdout/stderr to release pipe handles; the process is dead so
+                    // these will complete quickly or throw — either way we clean up.
+                    try { await stdOutTask; } catch { /* process killed */ }
+                    try { await stdErrTask; } catch { /* process killed */ }
                     cancellationToken.ThrowIfCancellationRequested();
-                    throw new ConversionFailedException("Conversion timed out after 3 minutes.");
+                    throw new ConversionFailedException($"Conversion timed out after {_conversionTimeout.TotalMinutes} minutes.");
                 }
 
                 var stdOut = await stdOutTask;
@@ -198,17 +208,18 @@ public class LibreOfficeConversionService
         await File.WriteAllTextAsync(Path.Combine(userDir, "registrymodifications.xcu"), registryXml, cancellationToken);
     }
 
-    private static async Task TryKillAndWaitAsync(Process process)
+    private async Task TryKillAndWaitAsync(Process process)
     {
         try
         {
             if (!process.HasExited)
                 process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
+            using var killTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await process.WaitForExitAsync(killTimeout.Token);
         }
-        catch
+        catch (Exception ex)
         {
-            // Best effort: the process may already have exited or become inaccessible.
+            _logger.LogWarning(ex, "Failed to kill or wait for soffice process {ProcessId}.", process.Id);
         }
     }
 

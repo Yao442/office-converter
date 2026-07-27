@@ -74,7 +74,12 @@ public sealed class LdapConnectionService
             _ = (SearchResponse)connection.SendRequest(request, TimeSpan.FromSeconds(10));
             return new(true, null, settings.Host, settings.Port, settings.UseSsl, settings.BaseDn, authentication);
         }
-        catch (Exception ex) when (ex is LdapException or DirectoryOperationException or InvalidOperationException)
+        catch (Exception ex) when (ex is
+            LdapException or
+            DirectoryOperationException or
+            InvalidOperationException or
+            System.Net.Sockets.SocketException or
+            System.Security.Authentication.AuthenticationException)
         {
             return new(false, ex.Message, settings.Host, settings.Port, settings.UseSsl, settings.BaseDn, authentication);
         }

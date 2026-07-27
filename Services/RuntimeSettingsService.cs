@@ -8,7 +8,7 @@ namespace OfficeConverter.Services;
 public sealed class RuntimeSettingsService
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly string _path;
     private readonly IConfiguration _configuration;
 
@@ -21,19 +21,6 @@ public sealed class RuntimeSettingsService
             : Path.Combine(environment.ContentRootPath, configuredDirectory);
         Directory.CreateDirectory(dataDirectory);
         _path = Path.Combine(dataDirectory, "runtime-settings.json");
-    }
-
-    public async Task SaveServerCertificateAsync(
-        string thumbprint,
-        bool redirectToHttps,
-        CancellationToken cancellationToken)
-    {
-        await UpdateAsync(settings =>
-        {
-            var server = GetOrCreateObject(settings, "Server");
-            server["CertificateThumbprint"] = thumbprint;
-            server["RedirectToHttps"] = redirectToHttps;
-        }, cancellationToken);
     }
 
     public async Task SaveAdministratorGroupsAsync(
@@ -77,26 +64,32 @@ public sealed class RuntimeSettingsService
         }, cancellationToken);
     }
 
-    public async Task<bool> HasLdapBindPasswordAsync(CancellationToken cancellationToken) =>
-        await ReadLdapSecretAsync(decrypt: false, cancellationToken) is not null;
-
-    public async Task<string?> GetLdapBindPasswordAsync(CancellationToken cancellationToken) =>
-        await ReadLdapSecretAsync(decrypt: true, cancellationToken);
-
-    private async Task<string?> ReadLdapSecretAsync(bool decrypt, CancellationToken cancellationToken)
+    public async Task<bool> HasLdapBindPasswordAsync(CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await _lock.WaitAsync(cancellationToken);
+        try
+        {
+            var settings = await ReadCurrentSettingsAsync(cancellationToken);
+            return settings["Ldap"]?["ProtectedBindPassword"]?.GetValue<string>() is { Length: > 0 };
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<string?> GetLdapBindPasswordAsync(CancellationToken cancellationToken)
+    {
+        await _lock.WaitAsync(cancellationToken);
         try
         {
             var settings = await ReadCurrentSettingsAsync(cancellationToken);
             var protectedValue = settings["Ldap"]?["ProtectedBindPassword"]?.GetValue<string>();
-            if (string.IsNullOrEmpty(protectedValue))
-                return null;
-            return decrypt ? UnprotectSecret(protectedValue) : string.Empty;
+            return string.IsNullOrEmpty(protectedValue) ? null : UnprotectSecret(protectedValue);
         }
         finally
         {
-            _writeLock.Release();
+            _lock.Release();
         }
     }
 
@@ -127,6 +120,7 @@ public sealed class RuntimeSettingsService
             protectedBytes,
             Encoding.UTF8.GetBytes("OfficeConverter.LdapBindPassword.v1"),
             DataProtectionScope.CurrentUser);
+        CryptographicOperations.ZeroMemory(protectedBytes);
         try
         {
             return Encoding.UTF8.GetString(clearBytes);
@@ -139,7 +133,7 @@ public sealed class RuntimeSettingsService
 
     public async Task<DirectoryLdapSettings> GetLdapSettingsAsync(CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await _lock.WaitAsync(cancellationToken);
         try
         {
             var settings = await ReadCurrentSettingsAsync(cancellationToken);
@@ -154,17 +148,17 @@ public sealed class RuntimeSettingsService
         }
         finally
         {
-            _writeLock.Release();
+            _lock.Release();
         }
     }
 
     // Reads straight from the persisted file (or its configuration-backed default) on every
-    // call, unlike the group/certificate settings which are only read once into IConfiguration
+    // call, unlike the group settings which are only read once into IConfiguration
     // at startup. That's deliberate: a banner is meant to go up immediately without requiring
     // an admin to restart the whole service just to post a notice.
     public async Task<string> GetBannerMessageAsync(CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await _lock.WaitAsync(cancellationToken);
         try
         {
             var settings = await ReadCurrentSettingsAsync(cancellationToken);
@@ -174,27 +168,38 @@ public sealed class RuntimeSettingsService
         }
         finally
         {
-            _writeLock.Release();
+            _lock.Release();
         }
     }
 
     private async Task UpdateAsync(Action<JsonObject> update, CancellationToken cancellationToken)
     {
         var temporaryPath = _path + ".tmp";
-        await _writeLock.WaitAsync(cancellationToken);
+        await _lock.WaitAsync(cancellationToken);
         try
         {
             var settings = await ReadCurrentSettingsAsync(cancellationToken);
             update(settings);
-            await File.WriteAllTextAsync(
-                temporaryPath,
-                settings.ToJsonString(JsonOptions),
-                cancellationToken);
-            File.Move(temporaryPath, _path, overwrite: true);
+            try
+            {
+                await File.WriteAllTextAsync(
+                    temporaryPath,
+                    settings.ToJsonString(JsonOptions),
+                    cancellationToken);
+                if (File.Exists(_path))
+                    File.Replace(temporaryPath, _path, null);
+                else
+                    File.Move(temporaryPath, _path);
+            }
+            catch
+            {
+                try { File.Delete(temporaryPath); } catch { /* best effort */ }
+                throw;
+            }
         }
         finally
         {
-            _writeLock.Release();
+            _lock.Release();
         }
     }
 
@@ -216,10 +221,6 @@ public sealed class RuntimeSettingsService
             },
             ["Server"] = new JsonObject
             {
-                ["HttpPort"] = _configuration.GetValue("Server:HttpPort", 80),
-                ["HttpsPort"] = _configuration.GetValue("Server:HttpsPort", 443),
-                ["CertificateThumbprint"] = _configuration["Server:CertificateThumbprint"],
-                ["RedirectToHttps"] = _configuration.GetValue("Server:RedirectToHttps", false),
                 ["DataDirectory"] = _configuration["Server:DataDirectory"] ?? "data",
             },
             ["Banner"] = new JsonObject

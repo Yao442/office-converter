@@ -82,45 +82,53 @@ public sealed class AuditLogService
     public async Task<IReadOnlyList<AuditEvent>> ReadRecentAsync(int maximum, CancellationToken cancellationToken)
     {
         maximum = Math.Clamp(maximum, 1, 500);
-        var paths = Directory.GetFiles(_auditDirectory, "audit-*.jsonl")
-            .OrderByDescending(Path.GetFileName)
-            .Take(7)
-            .ToArray();
-        if (paths.Length == 0)
-            return [];
 
+        // Capture file list under the write lock so no writes race with our enumeration,
+        // then release the lock before doing the expensive I/O. This lets concurrent writes
+        // proceed while we read, and since JSONL is append-only, any new data landing in
+        // already-captured files is either a full line we'll see or a partial tail we won't —
+        // both are acceptable for an audit-tailing endpoint.
+        string[] paths;
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
-            var lines = new List<string>(maximum);
-            foreach (var path in paths)
-            {
-                var fileLines = await File.ReadAllLinesAsync(path, cancellationToken);
-                lines.InsertRange(0, fileLines.TakeLast(maximum - lines.Count));
-                if (lines.Count >= maximum)
-                    break;
-            }
-            var events = new List<AuditEvent>(Math.Min(maximum, lines.Count));
-            foreach (var line in lines.TakeLast(maximum).Reverse())
-            {
-                try
-                {
-                    var auditEvent = JsonSerializer.Deserialize<AuditEvent>(line, JsonOptions);
-                    if (auditEvent is not null)
-                        events.Add(auditEvent);
-                }
-                catch (JsonException)
-                {
-                    _logger.LogWarning("Skipped a malformed audit-log entry.");
-                }
-            }
-
-            return events;
+            paths = Directory.GetFiles(_auditDirectory, "audit-*.jsonl")
+                .OrderByDescending(Path.GetFileName)
+                .Take(7)
+                .ToArray();
         }
         finally
         {
             _writeLock.Release();
         }
+
+        if (paths.Length == 0)
+            return [];
+
+        var lines = new List<string>(maximum);
+        foreach (var path in paths)
+        {
+            var fileLines = await File.ReadAllLinesAsync(path, cancellationToken);
+            lines.InsertRange(0, fileLines.TakeLast(maximum - lines.Count));
+            if (lines.Count >= maximum)
+                break;
+        }
+        var events = new List<AuditEvent>(Math.Min(maximum, lines.Count));
+        foreach (var line in lines.TakeLast(maximum).Reverse())
+        {
+            try
+            {
+                var auditEvent = JsonSerializer.Deserialize<AuditEvent>(line, JsonOptions);
+                if (auditEvent is not null)
+                    events.Add(auditEvent);
+            }
+            catch (JsonException)
+            {
+                _logger.LogWarning("Skipped a malformed audit-log entry.");
+            }
+        }
+
+        return events;
     }
 
     private void DeleteExpiredLogs()

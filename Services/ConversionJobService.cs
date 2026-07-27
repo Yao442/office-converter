@@ -33,7 +33,7 @@ public sealed class ConversionJobService : BackgroundService
     private static readonly TimeSpan CompletedRetention = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
     private readonly ConcurrentDictionary<Guid, ConversionJob> _jobs = new();
-    private readonly ConcurrentDictionary<string, byte> _cleanupRetries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _cleanupRetries = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _admissionLock = new();
     private readonly HashSet<string> _pendingOwners = new(StringComparer.OrdinalIgnoreCase);
     private readonly Channel<ConversionJob> _queue;
@@ -42,9 +42,12 @@ public sealed class ConversionJobService : BackgroundService
     private readonly int _workerCount;
     private readonly int _capacity;
     private readonly string _jobsRoot;
+    private readonly string _resultsRoot;
 
     public ConversionJobService(
         IConfiguration configuration,
+        ConversionWorkDirectory workDirectory,
+        ConversionResultsDirectory resultsDirectory,
         LibreOfficeConversionService converter,
         ILogger<ConversionJobService> logger)
     {
@@ -52,7 +55,8 @@ public sealed class ConversionJobService : BackgroundService
         _logger = logger;
         _workerCount = Math.Clamp(configuration.GetValue("ConversionQueue:WorkerCount", 2), 1, 8);
         _capacity = Math.Clamp(configuration.GetValue("ConversionQueue:Capacity", 20), 1, 1000);
-        _jobsRoot = Path.Combine(Path.GetTempPath(), "OfficeConverter-jobs");
+        _jobsRoot = workDirectory.Root;
+        _resultsRoot = resultsDirectory.Root;
         _queue = Channel.CreateBounded<ConversionJob>(new BoundedChannelOptions(_capacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
@@ -84,13 +88,22 @@ public sealed class ConversionJobService : BackgroundService
         {
             var owner = reservation.Consume();
             _pendingOwners.Remove(owner);
-            var job = new ConversionJob(Guid.NewGuid(), owner, directory, inputs, DateTimeOffset.UtcNow);
+            var jobId = Guid.NewGuid();
+            var resultDirectory = Path.Combine(_resultsRoot, jobId.ToString("N"));
+            Directory.CreateDirectory(resultDirectory);
+            var job = new ConversionJob(
+                jobId,
+                owner,
+                directory,
+                resultDirectory,
+                inputs,
+                DateTimeOffset.UtcNow);
             if (!_jobs.TryAdd(job.Id, job))
                 throw new InvalidOperationException("Could not allocate a conversion job.");
             if (!_queue.Writer.TryWrite(job))
             {
                 _jobs.TryRemove(job.Id, out _);
-                ScheduleDelete(directory);
+                ScheduleDelete(job);
                 throw new ConversionQueueFullException();
             }
             return Snapshot(job);
@@ -122,7 +135,7 @@ public sealed class ConversionJobService : BackgroundService
         if (_jobs.TryRemove(id, out var job))
         {
             job.Cancellation.Cancel();
-            ScheduleDelete(job.Directory);
+            ScheduleDelete(job);
             job.Cancellation.Dispose();
         }
     }
@@ -138,7 +151,7 @@ public sealed class ConversionJobService : BackgroundService
             job.Status = JobStatus.Cancelled;
             job.CompletedAt = DateTimeOffset.UtcNow;
             job.Cancellation.Cancel();
-            ScheduleDelete(job.Directory);
+            ScheduleDelete(job);
             return true;
         }
     }
@@ -147,6 +160,9 @@ public sealed class ConversionJobService : BackgroundService
     {
         Directory.CreateDirectory(_jobsRoot);
         foreach (var directory in Directory.EnumerateDirectories(_jobsRoot))
+            ScheduleDelete(directory);
+        Directory.CreateDirectory(_resultsRoot);
+        foreach (var directory in Directory.EnumerateDirectories(_resultsRoot))
             ScheduleDelete(directory);
         var workers = Enumerable.Range(0, _workerCount)
             .Select(_ => RunWorkerAsync(stoppingToken))
@@ -162,7 +178,7 @@ public sealed class ConversionJobService : BackgroundService
         foreach (var job in _jobs.Values)
         {
             job.Cancellation.Cancel();
-            ScheduleDelete(job.Directory);
+            ScheduleDelete(job);
             job.Cancellation.Dispose();
         }
         _jobs.Clear();
@@ -193,6 +209,7 @@ public sealed class ConversionJobService : BackgroundService
                     var outputs = await _converter.ConvertBatchAsync(
                         groupInputs.Select(input => input.InputPath).ToArray(),
                         group.Key,
+                        job.ResultDirectory,
                         linkedCancellation.Token);
                     for (var index = 0; index < groupInputs.Length; index++)
                         converted.Add((groupInputs[index].DisplayName, outputs[index]));
@@ -210,7 +227,7 @@ public sealed class ConversionJobService : BackgroundService
                 }
                 else
                 {
-                    outputPath = Path.Combine(job.Directory, "converted-files.zip");
+                    outputPath = Path.Combine(job.ResultDirectory, "converted-files.zip");
                     using var stream = File.Create(outputPath);
                     using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
                     var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -244,7 +261,7 @@ public sealed class ConversionJobService : BackgroundService
                     job.Status = JobStatus.Cancelled;
                     job.CompletedAt = DateTimeOffset.UtcNow;
                 }
-                ScheduleDelete(job.Directory);
+                ScheduleDelete(job);
             }
             catch (Exception ex) when (ex is ConversionFailedException or LibreOfficeNotFoundException)
             {
@@ -257,7 +274,7 @@ public sealed class ConversionJobService : BackgroundService
                         : ex.Message;
                     job.CompletedAt = DateTimeOffset.UtcNow;
                 }
-                ScheduleDelete(job.Directory);
+                ScheduleDelete(job);
             }
             catch (Exception ex)
             {
@@ -268,7 +285,7 @@ public sealed class ConversionJobService : BackgroundService
                     job.Error = "An unexpected conversion error occurred.";
                     job.CompletedAt = DateTimeOffset.UtcNow;
                 }
-                ScheduleDelete(job.Directory);
+                ScheduleDelete(job);
             }
         }
     }
@@ -287,7 +304,7 @@ public sealed class ConversionJobService : BackgroundService
                 if (_jobs.TryRemove(pair.Key, out _))
                 {
                     job.Cancellation.Cancel();
-                    ScheduleDelete(job.Directory);
+                    ScheduleDelete(job);
                     job.Cancellation.Dispose();
                 }
             }
@@ -347,12 +364,30 @@ public sealed class ConversionJobService : BackgroundService
         _cleanupRetries.TryAdd(path, 0);
     }
 
+    private void ScheduleDelete(ConversionJob job)
+    {
+        ScheduleDelete(job.Directory);
+        ScheduleDelete(job.ResultDirectory);
+    }
+
     private void RetryCleanup()
     {
-        foreach (var path in _cleanupRetries.Keys)
+        const int MaxRetries = 100;
+        foreach (var pair in _cleanupRetries)
         {
-            if (TryDeleteDirectory(path))
-                _cleanupRetries.TryRemove(path, out _);
+            if (TryDeleteDirectory(pair.Key))
+            {
+                _cleanupRetries.TryRemove(pair.Key, out _);
+            }
+            else if (pair.Value >= MaxRetries)
+            {
+                _cleanupRetries.TryRemove(pair.Key, out _);
+                _logger.LogWarning("Giving up cleanup of {Path} after {MaxRetries} attempts.", pair.Key, MaxRetries);
+            }
+            else
+            {
+                _cleanupRetries[pair.Key] = pair.Value + 1;
+            }
         }
     }
 
@@ -403,6 +438,7 @@ public sealed class ConversionJobService : BackgroundService
         Guid id,
         string owner,
         string directory,
+        string resultDirectory,
         IReadOnlyList<ConversionJobInput> inputs,
         DateTimeOffset createdAt)
     {
@@ -410,6 +446,7 @@ public sealed class ConversionJobService : BackgroundService
         public Guid Id { get; } = id;
         public string Owner { get; } = owner;
         public string Directory { get; } = directory;
+        public string ResultDirectory { get; } = resultDirectory;
         public IReadOnlyList<ConversionJobInput> Inputs { get; } = inputs;
         public DateTimeOffset CreatedAt { get; } = createdAt;
         public CancellationTokenSource Cancellation { get; } = new();

@@ -15,18 +15,25 @@ Supported conversions are `.doc` to `.docx`, `.dot` to `.dotx`, `.xls` to
 2. From an elevated PowerShell prompt in that directory, run
    `.\install-prerequisites.ps1`.
 3. Reboot if the script reports that Windows requires it.
-4. Run `.\install-iis.ps1`.
-5. On the server itself, open `http://localhost/admin.html`.
-6. Set the exact AD groups allowed to administer the converter.
-7. Create the DNS record for the server name.
-8. Import the TLS certificate into Local Computer/Personal and add an HTTPS
-   binding for the site in IIS.
+4. Import the TLS certificate into Local Computer/Personal and copy its thumbprint.
+5. Run `.\install-iis.ps1 -CertificateThumbprint <thumbprint>`. If the site uses
+   a DNS host header, also pass `-HostName converter.example.com`.
+6. Open `/admin.html` using a DNS name covered by the certificate.
+7. Set the exact AD groups allowed to administer the converter.
+8. Create the DNS record for the server name.
 
 The prerequisite script installs the IIS role, Windows Authentication, IIS
 Manager, and the Microsoft .NET 8 Hosting Bundle. The IIS installer then creates
 an always-running, no-managed-code application pool, grants its identity access
 to application data, and configures the site to start automatically after a
-reboot. IIS owns ports 80 and 443 and manages the TLS certificate.
+reboot. IIS owns port 443 and manages the TLS certificate. The installer removes
+plaintext HTTP bindings so uploaded documents cannot cross the network without TLS.
+It also installs `OfficeConverterWorker` as a separate LocalService process with a
+service SID. The IIS application and worker share only the locked-down `work`
+directory and an ACL-protected local named pipe. Converted bytes are streamed back
+into the app-only `data/results` directory, so the web process never opens a path
+provided by the lower-privilege worker. The worker cannot read the `data` directory
+containing administrator credentials, LDAP secrets, runtime settings, or audits.
 
 ## Authentication and authorization
 
@@ -49,7 +56,8 @@ identity. A generic proxy cannot simply forward a Negotiate challenge.
 
 ## Security and operations
 
-- Every conversion runs with an isolated LibreOffice profile and macros disabled.
+- Every conversion runs in a separate low-privilege Windows worker service, with an
+  isolated LibreOffice profile and macros disabled.
 - Upload type, signature, file count, size, process concurrency, and execution
   time are bounded. A batch is limited to 200 MB, four uploads may be admitted
   concurrently, and each user may own one active conversion job.
@@ -66,7 +74,8 @@ identity. A generic proxy cannot simply forward a Negotiate challenge.
 - Protect the installation directory from modification by ordinary users and
   forward audit files to your central SIEM for tamper-resistant retention.
 - The installer grants the IIS application-pool identity write access to the
-  `data` directory because it contains configuration and audit data.
+  `data` directory because it contains configuration and audit data. The conversion
+  worker is deliberately excluded from that ACL.
 - Use endpoint protection and OS sandboxing appropriate for a native parser that
   processes untrusted documents.
 
